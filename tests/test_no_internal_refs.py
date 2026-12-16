@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 FILES = sorted(
     list((ROOT / "symbols_mcp" / "skills").glob("*.md"))
     + [ROOT / "README.md", ROOT / "SETUP.md"]
-    + [p for p in (ROOT / "templates").rglob("*") if p.is_file() and p.suffix in {".md", ".sh", ""}]
+    + [p for p in (ROOT / "templates").rglob("*") if p.is_file() and p.suffix in {".md", ".sh", ".py", ""}]
 )
 
 BOARD_ID = re.compile(r"\b[A-Z][A-Z0-9]+(?:-[A-Z0-9]+)+-[0-9]+\b")

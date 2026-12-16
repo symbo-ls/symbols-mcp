@@ -8,6 +8,8 @@ the Markdown the MCP tools answer with, and never loads the MCP server.
 import asyncio
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -18,6 +20,7 @@ from symbols_mcp import core
 from symbols_mcp.core import api, frank
 
 ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS = sorted((ROOT / "templates" / "skills" / "symbols" / "scripts").glob("*.py"))
 
 
 def test_core_imports_without_the_mcp_server():
@@ -189,3 +192,53 @@ def test_docs_list_read_search():
         core.read_doc("NOPE")
     hits = core.search_docs("fetch.early", 2)
     assert hits and {"file", "section", "line", "score", "snippet"} <= set(hits[0])
+
+
+@pytest.mark.parametrize("script", SCRIPTS, ids=lambda p: p.name)
+def test_skill_scripts_compile_and_show_help(script):
+    """CORE-12: every skill script compiles and runs --help against the installed core."""
+    compile(script.read_text(encoding="utf-8"), str(script), "exec")
+    out = subprocess.run([sys.executable, str(script), "--help"], capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    assert "usage:" in out.stdout
+
+
+def test_skill_scripts_use_only_public_core_names():
+    for script in SCRIPTS:
+        text = script.read_text()
+        for name in re.findall(r"\bcore\.([A-Za-z_]\w*)", text):
+            assert name in core.__all__, f"{script.name}: core.{name}"
+
+
+def test_audit_summary_script_on_a_real_project(tmp_path):
+    """CORE-13: audit_summary.py prints counts per rule from the real frank-audit CLI."""
+    if not shutil.which(frank.FRANK_AUDIT_BIN):
+        pytest.skip("frank-audit CLI not installed")
+    sd = tmp_path / "symbols" / "components"
+    sd.mkdir(parents=True)
+    (sd / "Card.js").write_text("export const Card = { color: '#fff', text: 'hi' }\n")
+    (sd / "index.js").write_text("export * from './Card.js'\n")
+    (tmp_path / "symbols" / "state.js").write_text("export default {}\n")
+    script = next(s for s in SCRIPTS if s.name == "audit_summary.py")
+    out = subprocess.run([sys.executable, str(script), str(tmp_path / "symbols"), "--rule", "FA301"],
+                         capture_output=True, text=True)
+    assert out.returncode == 1, out.stderr
+    assert "FA301 x1" in out.stdout
+    assert "components/Card.js:1" in out.stdout
+
+
+def test_init_rules_installs_the_skill_scripts(tmp_path):
+    """CORE-14: init-rules copies SKILL.md and scripts/ into .claude/skills/symbols/."""
+    if not shutil.which("node"):
+        pytest.skip("node not installed")
+    out = subprocess.run(
+        ["node", str(ROOT / "bin" / "symbols-mcp-init-rules.cjs"), str(tmp_path), "--only=claude", "--no-hooks"],
+        capture_output=True, text=True, env={**os.environ, "HOME": str(tmp_path / "home")},
+    )
+    assert out.returncode == 0, out.stderr
+    dest = tmp_path / ".claude" / "skills" / "symbols"
+    assert (dest / "SKILL.md").is_file()
+    for script in SCRIPTS:
+        assert (dest / "scripts" / script.name).read_text() == script.read_text()
+    installed = sorted(p.relative_to(dest).as_posix() for p in dest.rglob("*") if p.is_file())
+    assert installed == ["SKILL.md"] + [f"scripts/{s.name}" for s in SCRIPTS]

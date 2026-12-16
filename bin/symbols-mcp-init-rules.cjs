@@ -22,6 +22,7 @@
  *   .clinerules                     — Cline (VS Code)
  *   AGENTS.md                       — Codex / Copilot / Gemini CLI / Aider / Cody / Goose / Warp / Antigravity / fallback
  *   .claude/skills/symbols/SKILL.md — Claude Code agent skill (auto-loads on Symbols work)
+ *   .claude/skills/symbols/scripts/*.py — scripts the skill runs against symbols_mcp.core
  *
  * Claude Code hooks (installed alongside CLAUDE.md unless --no-hooks):
  *   .claude/settings.json                     — wires the three hooks below
@@ -298,9 +299,13 @@ if (installSkills) {
   if (!skillDirs.length) {
     console.error(`  ✗ no skill templates found under templates/skills/ (this is a packaging bug)`)
   }
-  for (const skill of skillDirs) {
-    const srcPath = path.join(SKILLS_SRC_DIR, skill, 'SKILL.md')
-    const dstPath = path.join(SKILL_DEST_ROOT, skill, 'SKILL.md')
+  // Every file of a skill folder: SKILL.md and the scripts it names.
+  const skillFiles = (dir, rel = '') => fs.readdirSync(path.join(dir, rel), { withFileTypes: true })
+    .filter(e => !e.name.startsWith('.') && e.name !== '__pycache__' && !e.name.endsWith('.pyc'))
+    .flatMap(e => e.isDirectory() ? skillFiles(dir, path.join(rel, e.name)) : [path.join(rel, e.name)])
+  for (const [skill, file] of skillDirs.flatMap(s => skillFiles(path.join(SKILLS_SRC_DIR, s)).map(f => [s, f]))) {
+    const srcPath = path.join(SKILLS_SRC_DIR, skill, file)
+    const dstPath = path.join(SKILL_DEST_ROOT, skill, file)
     const dstLabel = (flagGlobal ? '~/' + path.relative(HOME, dstPath) : path.relative(PROJECT, dstPath))
     if (flagList) {
       const exists = fs.existsSync(dstPath)

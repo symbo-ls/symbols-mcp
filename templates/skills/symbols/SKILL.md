@@ -43,6 +43,28 @@ If the symbols-mcp server is not connected, say so and ask to add it
 - Signature is `(el, s)` — no destructuring. Handler helpers as `const x = () =>`
   arrow consts. Dynamic `await import('pkg')` inside handlers, never top-level.
 
+## Large jobs: write code against `symbols_mcp.core`
+
+When a task touches many files or a large result (auditing a whole project,
+running the fix loop, reading a big platform project), do not call the MCP
+tools one by one and read every result. Write a short Python script that
+imports `symbols_mcp.core`, filter the results in the script, and print only
+what you need. Run it with `uv run --with symbols-mcp python <script>.py`.
+
+Ready-made scripts next to this file (read one before adapting it):
+
+- `scripts/audit_summary.py <symbols-dir> [--rule FA3]`: finding counts per rule, a few examples each.
+- `scripts/fix_loop.py <symbols-dir> [--apply]`: safe fixes, proposed edit ops, verify; dry run by default.
+- `scripts/project_summary.py <owner/key> [--grep X]`: a platform project's shape, not its data.
+
+`core` functions return Python data: `audit(code, file_path)`, `audit_project(dir)`,
+`safe_fix`, `prescribe`, `apply_edit_ops(dir, ops)`, `verify`, `rollback(dir, op_id)`,
+`project_context(cwd)`, `to_platform_json(source, section)`, `search_docs(query)`,
+`list_docs()`, `read_doc(name)`, and async `list_projects`, `get_project`,
+`save_changes(project, changes)`, `publish`, `push`. The platform functions use
+the token `smbls login` cached; never put a token or password in a script.
+`help(core)` lists the rest. Single small checks still go through the MCP tools.
+
 ## CLI quick reference
 
 - `smbls start` — dev server for the current project
