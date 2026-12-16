@@ -83,6 +83,25 @@ Findings drift vs the old regex output is expected and correct — frank-audit d
 7. push                → deploy to environment
 ```
 
+### From code: `symbols_mcp.core`
+
+The same tools as a Python library, for scripts an agent writes and runs in its
+own shell (Claude Code, for example). Results come back as data, so a script
+filters them and prints only what matters instead of passing every result
+through the model. Importing it does not start the MCP server.
+
+```python
+from symbols_mcp import core
+
+result = core.audit_project("symbols")
+print(len(result["findings"]), "findings")
+```
+
+Run a script with `uv run --with symbols-mcp python script.py`. The platform
+functions (`list_projects`, `get_project`, `save_changes`, `publish`, `push`)
+are async and use the token `smbls login` cached. The `symbols` agent skill
+installs ready-made scripts in `.claude/skills/symbols/scripts/`.
+
 ## Resources
 
 ### Skills (documentation)
