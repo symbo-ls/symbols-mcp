@@ -23,6 +23,7 @@ from pathlib import Path
 import pytest
 
 server = importlib.import_module("symbols_mcp.server")
+frank = importlib.import_module("symbols_mcp.core.frank")
 
 ROOT = Path(__file__).resolve().parent.parent
 NODE_SERVER = ROOT / "bin" / "symbols-mcp.cjs"
@@ -59,9 +60,9 @@ def _big_playbook():
 @pytest.fixture
 def stub_audit(monkeypatch):
     """No frank-audit subprocess, no network: one finding on the file."""
-    monkeypatch.setattr(server, "FRANK_AUDIT_URL", None)
+    monkeypatch.setattr(frank, "FRANK_AUDIT_URL", None)
     finding = {"ruleId": "FA301", "file": FILE, "line": 3, "severity": "critical", "message": "Raw hex color"}
-    monkeypatch.setattr(server, "_run_frank_audit",
+    monkeypatch.setattr(frank, "_run_frank_audit",
                         lambda *a, **k: {"schema": "frank-audit/1.0", "ok": True, "findings": [finding]})
 
 

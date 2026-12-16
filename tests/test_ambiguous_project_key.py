@@ -23,6 +23,7 @@ from pathlib import Path
 import pytest
 
 server = importlib.import_module("symbols_mcp.server")
+api = importlib.import_module("symbols_mcp.core.api")
 
 ROOT = Path(__file__).resolve().parent.parent
 NODE_SERVER = ROOT / "bin" / "symbols-mcp.cjs"
@@ -43,7 +44,7 @@ def _fake_api(monkeypatch, seen):
             return {"success": True, "data": {"_id": "64b0000000000000000000c1", "components": {"Hero": {}}}}
         return {"success": False, "error": "not_found"}
 
-    monkeypatch.setattr(server, "_api_request", fake)
+    monkeypatch.setattr(api, "_api_request", fake)
 
 
 def test_resolver_names_the_candidates(monkeypatch):

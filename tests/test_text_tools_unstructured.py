@@ -24,6 +24,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 from mcp.types import TextContent
 
 server = importlib.import_module("symbols_mcp.server")
+frank = importlib.import_module("symbols_mcp.core.frank")
 
 ROOT = Path(__file__).resolve().parent.parent
 NODE_SERVER = ROOT / "bin" / "symbols-mcp.cjs"
@@ -92,8 +93,8 @@ class _FakeClient:
 @pytest.fixture
 def offline(monkeypatch):
     monkeypatch.setattr(server.httpx, "AsyncClient", _FakeClient)
-    monkeypatch.setattr(server, "_run_frank_audit", lambda *a, **kw: {"ok": True, "findings": []})
-    monkeypatch.setattr(server, "_structural_checks", lambda code: [])
+    monkeypatch.setattr(frank, "_run_frank_audit", lambda *a, **kw: {"ok": True, "findings": []})
+    monkeypatch.setattr(frank, "_structural_checks", lambda code: [])
 
 
 async def _list_and_call(calls):

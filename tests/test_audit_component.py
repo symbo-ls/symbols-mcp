@@ -29,6 +29,7 @@ from pathlib import Path
 import pytest
 
 server = importlib.import_module("symbols_mcp.server")
+frank = importlib.import_module("symbols_mcp.core.frank")
 
 FUNCTIONS_FILE = """export const formatPrice = function formatPrice (value, currency) {
   const n = Number(value) || 0
@@ -123,7 +124,7 @@ def _finding(rule, file, line=1, severity="critical"):
 
 
 def test_cli_audit_places_the_code_and_keeps_only_its_findings(monkeypatch):
-    monkeypatch.setattr(server, "FRANK_AUDIT_URL", None)
+    monkeypatch.setattr(frank, "FRANK_AUDIT_URL", None)
     seen = {}
 
     def fake_run(*args, **kwargs):
@@ -137,7 +138,7 @@ def test_cli_audit_places_the_code_and_keeps_only_its_findings(monkeypatch):
             _finding("FA303", os.path.join(str(root), "functions", "listQuerySet.js"), 6, "systemic"),
         )
 
-    monkeypatch.setattr(server, "_run_frank_audit", fake_run)
+    monkeypatch.setattr(frank, "_run_frank_audit", fake_run)
     result = server._audit_code(FUNCTIONS_FILE, "functions/listQuerySet.js")
 
     assert "functions/listQuerySet.js" in seen["files"]
@@ -152,20 +153,20 @@ def test_cli_audit_places_the_code_and_keeps_only_its_findings(monkeypatch):
 
 
 def test_auditing_state_js_writes_no_second_state_file(monkeypatch):
-    monkeypatch.setattr(server, "FRANK_AUDIT_URL", None)
+    monkeypatch.setattr(frank, "FRANK_AUDIT_URL", None)
     seen = {}
 
     def fake_run(*args, **kwargs):
         seen["state"] = (Path(args[1]) / "state.js").read_text(encoding="utf-8")
         return _payload()
 
-    monkeypatch.setattr(server, "_run_frank_audit", fake_run)
+    monkeypatch.setattr(frank, "_run_frank_audit", fake_run)
     server._audit_code("export default { open: false }\n", "state.js")
     assert seen["state"] == "export default { open: false }\n"
 
 
 def test_http_audit_sends_the_file_and_its_slot(monkeypatch):
-    monkeypatch.setattr(server, "FRANK_AUDIT_URL", "http://frank-audit.test")
+    monkeypatch.setattr(frank, "FRANK_AUDIT_URL", "http://frank-audit.test")
     sent = {}
 
     class _Resp:
@@ -210,8 +211,8 @@ def test_slot_follows_frank_discovery(rel, slot):
 
 
 def test_report_names_the_audited_path(monkeypatch):
-    monkeypatch.setattr(server, "FRANK_AUDIT_URL", None)
-    monkeypatch.setattr(server, "_run_frank_audit", lambda *a, **k: _payload())
+    monkeypatch.setattr(frank, "FRANK_AUDIT_URL", None)
+    monkeypatch.setattr(frank, "_run_frank_audit", lambda *a, **k: _payload())
     out = server.audit_component(FUNCTIONS_FILE, file_path="functions/listQuerySet.js")
     assert "Audited as: `functions/listQuerySet.js`" in out
     out = server.audit_component(COMPONENT_FILE)
@@ -220,8 +221,8 @@ def test_report_names_the_audited_path(monkeypatch):
 
 
 def test_report_explains_a_refused_path(monkeypatch):
-    monkeypatch.setattr(server, "FRANK_AUDIT_URL", None)
-    monkeypatch.setattr(server, "_run_frank_audit", lambda *a, **k: _payload())
+    monkeypatch.setattr(frank, "FRANK_AUDIT_URL", None)
+    monkeypatch.setattr(frank, "_run_frank_audit", lambda *a, **k: _payload())
     out = server.audit_component(COMPONENT_FILE, file_path="../../etc/passwd.js")
     assert "Audited as: `components/PriceCard.js`" in out
     assert "outside the project" in out
@@ -256,7 +257,7 @@ def _rules(result):
 
 @needs_frank_audit
 def test_real_functions_file_gets_no_component_or_harness_findings(monkeypatch):
-    monkeypatch.setattr(server, "FRANK_AUDIT_URL", None)
+    monkeypatch.setattr(frank, "FRANK_AUDIT_URL", None)
     result = server._audit_code(FUNCTIONS_FILE, "functions/formatPrice.js")
     assert not result.get("unavailable"), result
     rules = _rules(result)
@@ -266,7 +267,7 @@ def test_real_functions_file_gets_no_component_or_harness_findings(monkeypatch):
 
 @needs_frank_audit
 def test_real_default_component_audit_has_no_harness_findings(monkeypatch):
-    monkeypatch.setattr(server, "FRANK_AUDIT_URL", None)
+    monkeypatch.setattr(frank, "FRANK_AUDIT_URL", None)
     result = server._audit_code(COMPONENT_FILE)
     assert not result.get("unavailable"), result
     assert not (_rules(result) & HARNESS_RULES), _rules(result)
@@ -274,7 +275,7 @@ def test_real_default_component_audit_has_no_harness_findings(monkeypatch):
 
 @needs_frank_audit
 def test_real_component_rules_still_apply_in_components(monkeypatch):
-    monkeypatch.setattr(server, "FRANK_AUDIT_URL", None)
+    monkeypatch.setattr(frank, "FRANK_AUDIT_URL", None)
     # A component written as a function is still caught where components live.
     assert "FA903" in _rules(server._audit_code(COMPONENT_AS_FUNCTION, "components/Card.js"))
     # A component file whose export does not match its name is still caught.

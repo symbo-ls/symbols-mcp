@@ -43,6 +43,7 @@ from pathlib import Path
 import pytest
 
 from symbols_mcp import server
+from symbols_mcp.core import frank
 
 ROOT = Path(__file__).resolve().parent.parent
 NODE_SERVER = ROOT / "bin" / "symbols-mcp.cjs"
@@ -389,8 +390,8 @@ def test_rule_66_reads_the_allow_comments_and_reports_the_unused():
 
 
 def test_python_report_lists_rule_66(monkeypatch):
-    monkeypatch.setattr(server, "FRANK_AUDIT_URL", None)
-    monkeypatch.setattr(server, "_run_frank_audit", lambda *a, **k: {"ok": True, "findings": []})
+    monkeypatch.setattr(frank, "FRANK_AUDIT_URL", None)
+    monkeypatch.setattr(frank, "_run_frank_audit", lambda *a, **k: {"ok": True, "findings": []})
     out = server.audit_component(IF_IN_FLOW)
     assert out.split("## Warnings")[1].count("[Rule 66]") == 3
 
@@ -401,8 +402,8 @@ def test_existing_fixtures_stay_clean(code):
 
 
 def test_python_report_lists_the_warnings(monkeypatch):
-    monkeypatch.setattr(server, "FRANK_AUDIT_URL", None)
-    monkeypatch.setattr(server, "_run_frank_audit", lambda *a, **k: {"ok": True, "findings": []})
+    monkeypatch.setattr(frank, "FRANK_AUDIT_URL", None)
+    monkeypatch.setattr(frank, "_run_frank_audit", lambda *a, **k: {"ok": True, "findings": []})
     out = server.audit_component(REPEATED_CONDITION + HOVER_NO_ACTIVE + BUTTON_PADDING)
     warnings = out.split("## Warnings")[1]
     assert warnings.count("[Rule 19]") == 1

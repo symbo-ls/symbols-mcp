@@ -6,108 +6,32 @@ import os
 import sys
 import json
 import logging
-import posixpath
 import re
-import subprocess
-import shutil
 from collections.abc import Callable
 from pathlib import Path
-from importlib.metadata import version as _pkg_version, PackageNotFoundError
 
 import httpx
 from mcp.server.fastmcp import FastMCP, Context
 
 from .docs_search import DocsIndex
-
-# ---------------------------------------------------------------------------
-# frank-audit subprocess bridge
-# ---------------------------------------------------------------------------
-# All audit / fix / verify / prescription work delegates to the
-# @symbo.ls/frank-audit Node CLI. Single source of truth for Symbols
-# project audit rules across stdio (this server) and HTTPS (the Node
-# proxy). When the CLI is unreachable, audit_component / audit_project
-# return a structured error rather than silently downgrading to the old
-# regex path.
-
-FRANK_AUDIT_BIN = os.getenv("FRANK_AUDIT_BIN", "frank-audit")
-FRANK_AUDIT_URL = os.getenv("FRANK_AUDIT_URL")  # optional HTTP fallback
-
-def _run_frank_audit(*args, stdin_data=None, timeout=120):
-    """Shell out to frank-audit CLI. Returns parsed JSON dict.
-
-    On error, returns { "ok": False, "error": {...} } in the same envelope
-    shape frank-audit emits — callers can treat success and failure
-    uniformly.
-    """
-    cmd = [FRANK_AUDIT_BIN, *args]
-    if "--json" not in args:
-        cmd.append("--json")
-    try:
-        result = subprocess.run(
-            cmd,
-            input=stdin_data,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-    except FileNotFoundError:
-        return {
-            "schema": "frank-audit/1.0",
-            "ok": False,
-            "error": {
-                "code": "E_FRANK_AUDIT_NOT_FOUND",
-                "message": f"frank-audit CLI not found (looked for: {FRANK_AUDIT_BIN}). Install with: npm i -g @symbo.ls/frank-audit",
-                "category": "user-error",
-                "retryable": False,
-            },
-        }
-    except subprocess.TimeoutExpired:
-        return {
-            "schema": "frank-audit/1.0",
-            "ok": False,
-            "error": {
-                "code": "E_FRANK_AUDIT_TIMEOUT",
-                "message": f"frank-audit timed out after {timeout}s",
-                "category": "transient",
-                "retryable": True,
-            },
-        }
-    if result.returncode != 0 and not result.stdout:
-        return {
-            "schema": "frank-audit/1.0",
-            "ok": False,
-            "error": {
-                "code": "E_FRANK_AUDIT_FAILED",
-                "message": f"frank-audit exited {result.returncode}: {result.stderr[:500]}",
-                "category": "permanent",
-                "retryable": False,
-            },
-        }
-    try:
-        return json.loads(result.stdout)
-    except json.JSONDecodeError as e:
-        return {
-            "schema": "frank-audit/1.0",
-            "ok": False,
-            "error": {
-                "code": "E_FRANK_AUDIT_BAD_OUTPUT",
-                "message": f"frank-audit emitted invalid JSON: {e}",
-                "category": "internal",
-                "retryable": False,
-                "details": {"stdout": result.stdout[:500], "stderr": result.stderr[:500]},
-            },
-        }
+from .core import api as _core_api, frank as _core_frank
+from .core._version import PACKAGE_VERSION
+from .core.api import API_BASE, _AUTH_HELP, SymbolsAPIError
+from .core.convert import to_platform_json
+from .core.docs import SKILLS_DIR
+from .core.project import project_context
+# Moved to symbols_mcp.core; still importable from here for existing callers.
+from .core.api import (  # noqa: F401
+    _ambiguous_key_message, _build_push_source, _looks_like_project_key,
+    _mcp_client_string, _resolve_project_id,
+)
+from .core.frank import (  # noqa: F401
+    FRANK_AUDIT_BIN, _audit_code, _frank_slot, _inline_audit_path, _structural_checks,
+)
 
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
-SKILLS_DIR = os.getenv("SYMBOLS_SKILLS_DIR", str(Path(__file__).resolve().parent / "skills"))
-
-try:
-    PACKAGE_VERSION = _pkg_version("symbols-mcp")
-except PackageNotFoundError:
-    PACKAGE_VERSION = "dev"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("symbols-mcp")
@@ -301,638 +225,6 @@ def _read_skills(*filenames: str) -> str:
 def _load_agent_instructions() -> str:
     """Load the upfront AI agent instructions from RULES.md."""
     return _read_skill("RULES.md")
-
-
-# ---------------------------------------------------------------------------
-# Audit helpers (deterministic rule checking)
-# ---------------------------------------------------------------------------
-
-
-
-# ---------------------------------------------------------------------------
-# JS source → JSON conversion helpers (mirrors @symbo.ls/frank pipeline)
-# ---------------------------------------------------------------------------
-
-# Data sections that the platform stores
-_DATA_KEYS = ("components", "pages", "snippets", "functions", "methods",
-              "designSystem", "state", "dependencies", "files", "config")
-
-# Sections that get auto-generated schema entries
-_CODE_SECTIONS = {"components", "pages", "functions", "methods", "snippets"}
-
-
-def _parse_js_to_json(source_code: str) -> dict:
-    """Parse DOMQL JavaScript source into platform JSON format.
-
-    Handles export const/default statements and converts JS object literals
-    to Python dicts. Functions are stringified as the platform expects.
-
-    This mirrors what @symbo.ls/frank toJSON does: parse source files into
-    a structured JSON object with components, pages, designSystem, etc.
-    """
-    result: dict = {}
-
-    # Strip import statements (DOMQL doesn't use imports between files)
-    code = re.sub(r"^\s*import\s+.*$", "", source_code, flags=re.MULTILINE)
-
-    # Try to parse as JSON directly first (already converted)
-    stripped = code.strip()
-    if stripped.startswith("{"):
-        try:
-            return json.loads(stripped)
-        except json.JSONDecodeError:
-            pass
-
-    # Extract named exports: export const Name = { ... }
-    # We find the name and capture everything after the = as raw JS
-    export_pattern = re.compile(
-        r"export\s+const\s+(\w+)\s*=\s*",
-        re.MULTILINE,
-    )
-
-    matches = list(export_pattern.finditer(code))
-    for i, m in enumerate(matches):
-        name = m.group(1)
-        start = m.end()
-        # Find the matching closing brace by counting depth
-        end = _find_object_end(code, start)
-        if end == -1:
-            continue
-        raw_obj = code[start:end]
-        result[name] = raw_obj.strip()
-
-    # Extract default export: export default { ... }
-    default_match = re.search(r"export\s+default\s+", code)
-    if default_match and not matches:
-        start = default_match.end()
-        end = _find_object_end(code, start)
-        if end != -1:
-            raw_obj = code[start:end].strip()
-            result["__default__"] = raw_obj
-
-    return result
-
-
-def _find_object_end(code: str, start: int) -> int:
-    """Find the end position of a JS object/array literal starting at `start`."""
-    if start >= len(code):
-        return -1
-
-    # Skip whitespace to find opening brace/bracket
-    i = start
-    while i < len(code) and code[i] in " \t\n\r":
-        i += 1
-
-    if i >= len(code) or code[i] not in "{[":
-        return -1
-
-    opener = code[i]
-    closer = "}" if opener == "{" else "]"
-    depth = 1
-    i += 1
-    in_string = None
-    in_template = False
-    escaped = False
-
-    while i < len(code) and depth > 0:
-        ch = code[i]
-
-        if escaped:
-            escaped = False
-            i += 1
-            continue
-
-        if ch == "\\":
-            escaped = True
-            i += 1
-            continue
-
-        if in_string:
-            if ch == in_string:
-                in_string = None
-            i += 1
-            continue
-
-        if in_template:
-            if ch == "`":
-                in_template = False
-            i += 1
-            continue
-
-        if ch in ("'", '"'):
-            in_string = ch
-        elif ch == "`":
-            in_template = True
-        elif ch == opener:
-            depth += 1
-        elif ch == closer:
-            depth -= 1
-
-        i += 1
-
-    return i if depth == 0 else -1
-
-
-def _js_obj_to_json(raw_js: str) -> str | dict:
-    """Best-effort convert a JS object literal string to JSON-compatible format.
-
-    Handles: unquoted keys, trailing commas, single quotes, arrow functions (stringified),
-    template literals, shorthand methods.
-    """
-    s = raw_js.strip()
-
-    # Stringify function values: (args) => { ... } or function(...) { ... }
-    # Replace with their string representation
-    s = _stringify_functions_in_js(s)
-
-    # Convert single quotes to double quotes (outside of already-double-quoted strings)
-    s = _normalize_quotes(s)
-
-    # Quote unquoted keys: { foo: ... } → { "foo": ... }
-    s = re.sub(
-        r'(?<=[\{,\n])\s*([a-zA-Z_$][\w$]*)\s*:',
-        lambda m: f' "{m.group(1)}":',
-        s,
-    )
-    # Also handle @-prefixed keys (breakpoints like @mobileL)
-    s = re.sub(
-        r'(?<=[\{,\n])\s*(@[\w$]+)\s*:',
-        lambda m: f' "{m.group(1)}":',
-        s,
-    )
-
-    # Remove trailing commas before } or ]
-    s = re.sub(r",\s*([}\]])", r"\1", s)
-
-    # Try parsing
-    try:
-        return json.loads(s)
-    except json.JSONDecodeError:
-        # Return as raw string if we can't parse
-        return s
-
-
-def _stringify_functions_in_js(code: str) -> str:
-    """Find arrow functions and regular functions in JS and replace with their string form."""
-    result = []
-    i = 0
-    while i < len(code):
-        # Check for arrow function patterns: (...) => or word =>
-        arrow_match = re.match(
-            r'(\([^)]*\)\s*=>|\w+\s*=>)\s*',
-            code[i:],
-        )
-        # Check for function keyword
-        func_match = re.match(r'function\s*\w*\s*\(', code[i:])
-
-        if arrow_match and _is_value_position(code, i):
-            fn_start = i
-            fn_end = _find_function_end(code, i, is_arrow=True)
-            if fn_end > i:
-                fn_body = code[fn_start:fn_end].strip()
-                result.append(json.dumps(fn_body))
-                i = fn_end
-                continue
-
-        if func_match and _is_value_position(code, i):
-            fn_start = i
-            fn_end = _find_function_end(code, i, is_arrow=False)
-            if fn_end > i:
-                fn_body = code[fn_start:fn_end].strip()
-                result.append(json.dumps(fn_body))
-                i = fn_end
-                continue
-
-        result.append(code[i])
-        i += 1
-
-    return "".join(result)
-
-
-def _is_value_position(code: str, pos: int) -> bool:
-    """Check if position is in a value context (after : or = or , or [ )."""
-    j = pos - 1
-    while j >= 0 and code[j] in " \t\n\r":
-        j -= 1
-    return j >= 0 and code[j] in ":=,["
-
-
-def _find_function_end(code: str, start: int, is_arrow: bool) -> int:
-    """Find end of a function expression."""
-    i = start
-    # Skip to arrow or opening brace
-    if is_arrow:
-        arrow_pos = code.find("=>", i)
-        if arrow_pos == -1:
-            return -1
-        i = arrow_pos + 2
-        # Skip whitespace
-        while i < len(code) and code[i] in " \t\n\r":
-            i += 1
-        if i < len(code) and code[i] == "{":
-            return _find_object_end(code, i)
-        # Single expression arrow: find end (next comma or closing brace at same depth)
-        depth = 0
-        while i < len(code):
-            ch = code[i]
-            if ch in "({[":
-                depth += 1
-            elif ch in ")}]":
-                if depth == 0:
-                    return i
-                depth -= 1
-            elif ch == "," and depth == 0:
-                return i
-            i += 1
-        return i
-    else:
-        # function(...) { ... } — find opening brace then match it
-        brace = code.find("{", i)
-        if brace == -1:
-            return -1
-        return _find_object_end(code, brace)
-
-
-def _normalize_quotes(s: str) -> str:
-    """Convert single-quoted strings to double-quoted strings."""
-    result = []
-    i = 0
-    while i < len(s):
-        if s[i] == "'":
-            # Find matching closing single quote
-            j = i + 1
-            while j < len(s):
-                if s[j] == "\\" and j + 1 < len(s):
-                    j += 2
-                    continue
-                if s[j] == "'":
-                    break
-                j += 1
-            inner = s[i + 1:j].replace('"', '\\"')
-            result.append(f'"{inner}"')
-            i = j + 1
-        elif s[i] == '"':
-            # Skip double-quoted strings as-is
-            j = i + 1
-            while j < len(s):
-                if s[j] == "\\" and j + 1 < len(s):
-                    j += 2
-                    continue
-                if s[j] == '"':
-                    break
-                j += 1
-            result.append(s[i:j + 1])
-            i = j + 1
-        else:
-            result.append(s[i])
-            i += 1
-    return "".join(result)
-
-
-def _encode_schema_code(code_str: str) -> str:
-    """Encode code for schema storage (frank format: newline→/////n, backtick→/////tilde)."""
-    return code_str.replace("\n", "/////n").replace("`", "/////tilde")
-
-
-def _build_schema_item(section: str, key: str, value: str | dict) -> dict:
-    """Build a schema metadata entry for a code-backed item (mirrors frank's buildSchemaItemFromData)."""
-    code_str = value if isinstance(value, str) else json.dumps(value, indent=2, default=str)
-    item: dict = {
-        "title": key,
-        "key": key,
-        "type": section,
-        "code": _encode_schema_code(f"export default {code_str}"),
-    }
-    if section in ("components", "pages"):
-        item.update({"settings": {"gridOptions": {}}, "props": {}, "interactivity": [], "dataTypes": [], "error": None})
-    return item
-
-
-def _build_changes_and_schema(data: dict) -> tuple[list, list, list]:
-    """Build coarse changes, granular changes, and orders from project data.
-
-    Mirrors the CLI push pipeline: frank → computeCoarseChanges → preprocessChanges.
-
-    Returns (changes, granular_changes, orders).
-    """
-    changes = []
-    granular = []
-    orders = []
-
-    for section_key, section_data in data.items():
-        if section_key not in _DATA_KEYS:
-            continue
-        if not isinstance(section_data, dict):
-            # Scalar or list values (e.g., state, dependencies)
-            changes.append(["update", [section_key], section_data])
-            granular.append(["update", [section_key], section_data])
-            continue
-
-        section_item_keys = []
-
-        for item_key, item_value in section_data.items():
-            path = [section_key, item_key]
-            changes.append(["update", path, item_value])
-            section_item_keys.append(item_key)
-
-            # Build granular changes for nested objects
-            if isinstance(item_value, dict):
-                item_keys = []
-                for prop_key, prop_value in item_value.items():
-                    granular.append(["update", path + [prop_key], prop_value])
-                    item_keys.append(prop_key)
-                if item_keys:
-                    orders.append({"path": path, "keys": item_keys})
-            else:
-                granular.append(["update", path, item_value])
-
-            # Auto-generate schema for code sections
-            if section_key in _CODE_SECTIONS:
-                schema_item = _build_schema_item(section_key, item_key, item_value)
-                schema_path = ["schema", section_key, item_key]
-                changes.append(["update", schema_path, schema_item])
-                # Delete old schema.code to force regeneration
-                granular.append(["delete", schema_path + ["code"]])
-                for sk, sv in schema_item.items():
-                    granular.append(["update", schema_path + [sk], sv])
-
-        if section_item_keys:
-            orders.append({"path": [section_key], "keys": section_item_keys})
-
-    return changes, granular, orders
-
-
-# ---------------------------------------------------------------------------
-# audit_component — the one file, where it lives in the project
-# ---------------------------------------------------------------------------
-# audit_component writes the code into a throwaway project and runs
-# frank-audit over it. Several rules depend on the file's folder (FA903 and
-# FA009 apply to components/ and snippets/, FA801 to pages/, FA006 to a file
-# outside every frank slot), so the code is written where the caller says it
-# lives. Rules about the PROJECT (FA008: the folder's index.js re-exports it,
-# FA010: context.js exists) cannot be answered by one file: their findings land
-# on the throwaway project's other files and are dropped.
-#
-# frank's discovery slots — mirror of @symbo.ls/frank-audit
-# src/core/constants.js FRANK_DIRS / FRANK_FILES. The HTTP /audit-content
-# endpoint is told the slot itself; the CLI derives it from the path.
-_FRANK_SLOT_DIRS = frozenset({
-    "components", "snippets", "pages", "functions", "methods",
-    "designSystem", "files", "assets",
-})
-_FRANK_ROOT_FILES = frozenset({
-    "state.js", "dependencies.js", "sharedLibraries.js", "globalScope.js",
-    "config.js", "envs.js", "lang.js", "cases.js", "index.js", "context.js",
-    "app.js", "schema.js",
-})
-# The sections a lazy route group's folder carries (@symbo.ls/frank
-# lazyGroups.js): `admin/components/X.js` ships as a component.
-_LAZY_GROUP_SLOTS = frozenset({"components", "pages", "functions", "methods", "snippets"})
-_FIRST_EXPORT_NAME = re.compile(
-    r"^[ \t]*export\s+(?:const|let|var|class|(?:async\s+)?function\*?)\s+([A-Za-z_$][\w$]*)",
-    re.M,
-)
-
-
-def _frank_slot(rel: str) -> str:
-    """The frank slot of a project-relative path (frank-audit classifySlot)."""
-    parts = rel.split("/")
-    if len(parts) == 1:
-        return parts[0][: -len(".js")] if parts[0] in _FRANK_ROOT_FILES else "orphan"
-    return parts[0] if parts[0] in _FRANK_SLOT_DIRS else "orphan"
-
-
-def _path_below_symbols_dir(path: str) -> str | None:
-    """A path relative to the project's symbols folder, read from the
-    project's own symbols.json (`dir`) when the path sits in a project on disk."""
-    try:
-        target = Path(path)
-        if not target.is_absolute():
-            target = Path.cwd() / target
-        found = _find_symbols_json(target.parent)
-        if not found:
-            return None
-        data = json.loads(found.read_text(encoding="utf-8"))
-        symbols_dir = (found.parent / str(data.get("dir") or "./symbols")).resolve()
-        return target.resolve().relative_to(symbols_dir).as_posix()
-    except (OSError, ValueError, json.JSONDecodeError):
-        return None
-
-
-def _inline_audit_path(code: str, file_path: str = "") -> tuple[str, str | None]:
-    """Where audit_component writes the code inside its throwaway project.
-
-    Returns (path relative to the symbols folder, note). The note says how a
-    given `file_path` was read when it was not used as given; None otherwise.
-    Without `file_path` the code is a component named after its first export.
-    """
-    match = _FIRST_EXPORT_NAME.search(code or "")
-    name = match.group(1) if match else "Inline"
-    default = f"components/{name}.js"
-    raw = (file_path or "").strip().replace("\\", "/")
-    if not raw:
-        return default, None
-
-    is_folder = raw.endswith("/")
-    if raw.startswith("/") or re.match(r"^[A-Za-z]:/", raw):
-        rel = _path_below_symbols_dir(raw)
-        if rel is None:
-            segments = [s for s in raw.split("/") if s]
-            if "symbols" in segments[:-1]:
-                last = len(segments) - 1 - segments[::-1].index("symbols")
-                rel = "/".join(segments[last + 1:])
-            else:
-                slot_at = [i for i, s in enumerate(segments[:-1]) if s in _FRANK_SLOT_DIRS]
-                rel = "/".join(segments[slot_at[-1]:]) if slot_at else segments[-1]
-    else:
-        rel = raw
-        while rel.startswith("./"):
-            rel = rel[2:]
-        if rel.startswith("symbols/"):
-            rel = rel[len("symbols/"):]
-
-    rel = posixpath.normpath(rel) if rel else "."
-    if rel in (".", "..") or rel.startswith("../") or rel.startswith("/") or "\x00" in rel:
-        return default, (
-            f"`file_path` {file_path!r} points outside the project; audited as `{default}`. "
-            "Pass the path relative to the project's symbols folder, e.g. 'functions/listQuerySet.js'."
-        )
-
-    note = None
-    parts = rel.split("/")
-    if is_folder or (len(parts) == 1 and parts[0] in _FRANK_SLOT_DIRS):
-        rel = f"{rel}/{name}.js"
-        parts = rel.split("/")
-    stem, ext = posixpath.splitext(parts[-1])
-    if ext not in (".js", ".mjs"):
-        if ext:
-            note = f"frank discovers `.js` files only; `{parts[-1]}` was audited as `{stem}.js`."
-        parts[-1] = f"{stem}.js"
-        rel = "/".join(parts)
-    if len(parts) > 2 and parts[0] not in _FRANK_SLOT_DIRS and parts[1] in _LAZY_GROUP_SLOTS:
-        in_group = "/".join(parts[1:])
-        note = (
-            f"`{rel}` sits in the folder of a lazy route group; audited as `{in_group}` "
-            "(a group's sections ship like the project's own). Whether the folder is a "
-            "declared group is a project check: run `symbols-audit <symbols-dir>`."
-        )
-        rel = in_group
-    return rel, note
-
-
-def _findings_for_file(payload: dict, rel: str, root: str | None = None) -> dict:
-    """The payload with only the findings about the audited file.
-
-    Every other file of the throwaway project (its index.js, context.js,
-    state.js) is scaffolding: a finding there is about the harness. A finding
-    a rule could not attribute (`<rule>`: the rule threw) is kept.
-    """
-    if not isinstance(payload, dict) or payload.get("ok") is False:
-        return payload
-    kept = []
-    for f in payload.get("findings", []) or []:
-        file = str(f.get("file") or "").replace("\\", "/")
-        if root and os.path.isabs(file):
-            try:
-                file = Path(file).resolve().relative_to(Path(root).resolve()).as_posix()
-            except ValueError:
-                pass
-        if file in (rel, "", "<rule>"):
-            kept.append(f)
-    return {**payload, "findings": kept}
-
-
-def _audit_code(code: str, file_path: str = "") -> dict:
-    """Run frank-audit over one source string, placed where it lives.
-
-    Delegates to @symbo.ls/frank-audit (Node CLI) — single source of truth
-    for Symbols audit rules. Falls back to an empty-result structure if
-    frank-audit is unreachable, with a clear `unavailable` flag so callers
-    can warn the user rather than silently passing.
-
-    `file_path` (relative to the project's symbols folder; see
-    `_inline_audit_path`) decides the file's folder and name. The result
-    carries `file` (where it was audited) and `note` (how `file_path` was read).
-    """
-    import tempfile
-    rel, note = _inline_audit_path(code, file_path)
-
-    def _done(payload: dict, root: str | None = None) -> dict:
-        result = _convert_findings_to_legacy(_findings_for_file(payload, rel, root))
-        result["file"] = rel
-        result["note"] = note
-        return result
-
-    # Preferred when FRANK_AUDIT_URL is set: the HTTP server's pure
-    # /audit-content endpoint (no fs). Otherwise the fs CLI on a temp project.
-    if FRANK_AUDIT_URL:
-        try:
-            r = httpx.post(
-                f"{FRANK_AUDIT_URL}/audit-content",
-                json={"code": code, "file": rel, "slot": _frank_slot(rel)},
-                timeout=15,
-            )
-            r.raise_for_status()
-            return _done(r.json())
-        except Exception as e:  # pylint: disable=broad-except
-            logger.warning("frank-audit HTTP audit-content failed: %s", e)
-            # fall through to CLI
-
-    with tempfile.TemporaryDirectory(prefix="frank-audit-") as tmp:
-        target = Path(tmp) / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(code, encoding="utf-8")
-        if rel != "state.js":
-            (Path(tmp) / "state.js").write_text("export default {}", encoding="utf-8")
-        result = _run_frank_audit("audit", str(tmp))
-        return _done(result, tmp)
-
-
-STRUCTURAL_CHECKS = Path(__file__).parent / "checks" / "structural.cjs"
-
-
-def _structural_checks(code: str) -> list[dict] | None:
-    """Shape checks for the STRICT rules a regex cannot see (Rules 19, 65, 66, 68).
-
-    One implementation, `checks/structural.cjs`, serves this server and the
-    Node one (bin/symbols-mcp.cjs). Returns warning entries, or None when
-    `node` is not available.
-    """
-    node = shutil.which("node")
-    if not node or not STRUCTURAL_CHECKS.exists():
-        return None
-    try:
-        proc = subprocess.run(
-            [node, str(STRUCTURAL_CHECKS)], input=code, capture_output=True,
-            text=True, timeout=20,
-        )
-        found = json.loads(proc.stdout or "[]")
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return None
-    return [
-        {"line": f.get("line", 0), "severity": "warning", "message": f.get("message", "")}
-        for f in found
-    ]
-
-
-def _add_structural_findings(result: dict, code: str) -> dict:
-    found = _structural_checks(code)
-    if found is None:
-        result["structural_note"] = "Structural checks (Rules 19, 65, 66, 68) need `node`; they did not run."
-        return result
-    if not found:
-        return result
-    result["warnings"] = list(result.get("warnings", [])) + found
-    total = len(result.get("violations", [])) + len(result["warnings"])
-    result["score"] = max(1, 10 - total)
-    if not result.get("unavailable"):
-        result["summary"] = (
-            f"{len(result.get('violations', []))} errors, {len(result['warnings'])} warnings "
-            f"— compliance score: {result['score']}/10"
-        )
-    return result
-
-
-def _convert_findings_to_legacy(payload: dict) -> dict:
-    """Convert frank-audit JSON payload to the legacy {violations,warnings,score}
-    shape audit_component callers expect."""
-    if payload.get("ok") is False:
-        err = payload.get("error", {})
-        return {
-            "passed": False,
-            "score": 0,
-            "violations": [{
-                "line": 0,
-                "severity": "error",
-                "message": f"[frank-audit unavailable: {err.get('code', 'unknown')}] {err.get('message', '')}",
-            }],
-            "warnings": [],
-            "summary": f"frank-audit unavailable: {err.get('code', 'unknown')}",
-            "unavailable": True,
-        }
-    findings = payload.get("findings", [])
-    violations = []
-    warnings = []
-    for f in findings:
-        sev = f.get("severity")
-        entry = {
-            "line": f.get("line", 0),
-            "severity": "error" if sev == "critical" else "warning",
-            "message": f"[{f.get('ruleId')}] {f.get('message')}",
-        }
-        if sev == "critical":
-            violations.append(entry)
-        else:
-            warnings.append(entry)
-    total_issues = len(violations) + len(warnings)
-    score = max(1, 10 - total_issues)
-    return {
-        "passed": len(violations) == 0,
-        "score": score,
-        "violations": violations,
-        "warnings": warnings,
-        "summary": f"{len(violations)} errors, {len(warnings)} warnings — compliance score: {score}/10",
-    }
 
 
 # ---------------------------------------------------------------------------
@@ -1895,7 +1187,7 @@ def audit_component(component_code: str, include_playbook: bool = False, file_pa
                    route group's folder ('admin/components/AdminTable.js') is
                    audited by its path inside the group. Empty → a component.
     """
-    result = _add_structural_findings(_audit_code(component_code, file_path), component_code)
+    result = _core_frank.audit(component_code, file_path)
     audited = result.get("file") or "components/Inline.js"
 
     output = f"""# Audit Report
@@ -1991,7 +1283,7 @@ async def audit_and_fix_frankability(
     if mode not in ("report", "safe-fix", "full"):
         return json.dumps({"ok": False, "error": {"code": "E_BAD_MODE", "message": "mode must be 'report' | 'safe-fix' | 'full'"}})
 
-    audit_result = _run_frank_audit("audit", symbols_dir)
+    audit_result = _core_frank.audit_project(symbols_dir)
     if audit_result.get("ok") is False:
         return json.dumps(audit_result, indent=2)
 
@@ -1999,10 +1291,7 @@ async def audit_and_fix_frankability(
         return json.dumps(audit_result, indent=2)
 
     # safe-fix and full both run the mechanical fix first
-    fix_args = ["fix", symbols_dir]
-    if aggressive:
-        fix_args.append("--aggressive")
-    fix_result = _run_frank_audit(*fix_args)
+    fix_result = _core_frank.safe_fix(symbols_dir, aggressive)
     if fix_result.get("ok") is False:
         return json.dumps(fix_result, indent=2)
 
@@ -2015,7 +1304,7 @@ async def audit_and_fix_frankability(
         fix_result["llmLoopSkipped"] = "MCP sampling not available in this host; call prescribe_frankability_fixes + apply_frankability_edit_ops manually"
         return json.dumps(fix_result, indent=2)
 
-    rx_payload = _run_frank_audit("prescriptions", symbols_dir)
+    rx_payload = _core_frank.prescribe(symbols_dir)
     if rx_payload.get("ok") is False:
         return json.dumps({**fix_result, "prescriptionsError": rx_payload.get("error")}, indent=2)
 
@@ -2152,16 +1441,7 @@ async def _run_llm_prescription_round(symbols_dir: str, rx: dict, ctx) -> dict:
             "llmReasoning": parsed_ops.get("reasoning"),
         }
 
-    # Apply via subprocess. Write to temp file.
-    import tempfile
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as tmp:
-        json.dump({"ops": ops}, tmp)
-        ops_path = tmp.name
-    try:
-        apply_result = _run_frank_audit("apply-edits", symbols_dir, "--ops", ops_path)
-    finally:
-        try: os.unlink(ops_path)
-        except OSError: pass
+    apply_result = _core_frank.apply_edit_ops(symbols_dir, {"ops": ops})
 
     if apply_result.get("ok") is False:
         return {
@@ -2227,7 +1507,7 @@ def prescribe_frankability_fixes(symbols_dir: str) -> str:
 
     Returns: JSON with schema version, opId, list of prescriptions.
     """
-    return json.dumps(_run_frank_audit("prescriptions", symbols_dir), indent=2)
+    return json.dumps(_core_frank.prescribe(symbols_dir), indent=2)
 
 
 @mcp.tool()
@@ -2249,20 +1529,11 @@ def apply_frankability_edit_ops(symbols_dir: str, ops_json: str) -> str:
 
     Returns: JSON with applied/skipped/rolledBack/baseline/finalState.
     """
-    import tempfile
     try:
         ops = json.loads(ops_json)
     except json.JSONDecodeError as e:
         return json.dumps({"ok": False, "error": {"code": "E_BAD_JSON", "message": f"ops_json is not valid JSON: {e}"}})
-    # Write to temp file for the CLI
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as tmp:
-        json.dump(ops, tmp)
-        ops_path = tmp.name
-    try:
-        return json.dumps(_run_frank_audit("apply-edits", symbols_dir, "--ops", ops_path), indent=2)
-    finally:
-        try: os.unlink(ops_path)
-        except OSError: pass
+    return json.dumps(_core_frank.apply_edit_ops(symbols_dir, ops), indent=2)
 
 
 @mcp.tool()
@@ -2294,7 +1565,7 @@ def verify_frankability(symbols_dir: str) -> str:
         entry { kind: 'toJSON-failed', error }, no fixedIssues.
       - The CLI could not run: { schema, ok: false, error: { code, message, ... } }.
     """
-    return json.dumps(_run_frank_audit("verify", symbols_dir), indent=2)
+    return json.dumps(_core_frank.verify(symbols_dir), indent=2)
 
 
 @mcp.tool()
@@ -2312,7 +1583,7 @@ def rollback_frankability(symbols_dir: str, op_id: str) -> str:
 
     Returns: JSON with { ok, restored: [...filePaths], opId }.
     """
-    return json.dumps(_run_frank_audit("rollback", op_id, symbols_dir), indent=2)
+    return json.dumps(_core_frank.rollback(symbols_dir, op_id), indent=2)
 
 
 @mcp.tool()
@@ -2324,7 +1595,7 @@ def snapshots_frankability(symbols_dir: str) -> str:
 
     Returns: JSON with { ok, opIds: [{ opId, timestamp, files }] }.
     """
-    return json.dumps(_run_frank_audit("snapshots", symbols_dir), indent=2)
+    return json.dumps(_core_frank.snapshots(symbols_dir), indent=2)
 
 
 @mcp.tool()
@@ -2342,7 +1613,7 @@ def frankability_log(symbols_dir: str, limit: int = 50) -> str:
 
     Returns: JSON with { ok, entries: [...] }.
     """
-    return json.dumps(_run_frank_audit("log", "--limit", str(limit), symbols_dir), indent=2)
+    return json.dumps(_core_frank.log(symbols_dir, limit), indent=2)
 
 
 @mcp.tool()
@@ -2359,7 +1630,7 @@ def explain_frankability_rule(rule_id: str) -> str:
 
     Returns: JSON with { ok, ruleId, name, severity, description, explanation }.
     """
-    return json.dumps(_run_frank_audit("explain", rule_id), indent=2)
+    return json.dumps(_core_frank.explain_rule(rule_id), indent=2)
 
 
 @mcp.tool(structured_output=False)
@@ -2539,29 +1810,10 @@ def convert_to_json(
         section: Target section — "components", "pages", "functions", "snippets",
                  "designSystem", "state". Determines how exports are categorized.
     """
-    parsed = _parse_js_to_json(source_code)
+    result = to_platform_json(source_code, section)
 
-    if not parsed:
+    if result is None:
         return "Could not parse any exports from the source code. Make sure it contains `export const Name = { ... }` or `export default { ... }`."
-
-    # Build the project data structure
-    result: dict = {}
-
-    for name, raw_value in parsed.items():
-        # Convert raw JS object literal to JSON
-        if isinstance(raw_value, str):
-            converted = _js_obj_to_json(raw_value)
-        else:
-            converted = raw_value
-
-        if name == "__default__":
-            # Default export — use as the entire section value
-            if section in ("designSystem", "state", "dependencies", "config"):
-                result[section] = converted
-            else:
-                result.setdefault(section, {})["default"] = converted
-        else:
-            result.setdefault(section, {})[name] = converted
 
     # Return as formatted JSON ready for save_to_project
     output = json.dumps(result, indent=2, default=str)
@@ -2706,117 +1958,6 @@ def detect_environment(
     return output + _references_block(DETECT_ENVIRONMENT_SKILLS[env_type])
 
 
-# ---------------------------------------------------------------------------
-# Project context — read symbols.json from cwd or a given path
-# ---------------------------------------------------------------------------
-
-def _find_symbols_json(start: Path) -> Path | None:
-    """Walk up from start looking for symbols.json. Stops at filesystem root."""
-    cur = start.resolve()
-    seen = set()
-    while cur not in seen:
-        seen.add(cur)
-        candidate = cur / "symbols.json"
-        if candidate.is_file():
-            return candidate
-        parent = cur.parent
-        if parent == cur:
-            return None
-        cur = parent
-    return None
-
-
-def _detect_env_type(project_root: Path, symbols_dir: Path | None) -> dict:
-    """Classify a project as local | cdn | json_runtime | remote_server | unknown.
-
-    Cheap filesystem inspection — no network, no expensive walks.
-    """
-    evidence: list[str] = []
-
-    has_symbols_dir = symbols_dir is not None and symbols_dir.exists() and symbols_dir.is_dir()
-    if has_symbols_dir:
-        evidence.append("symbols/ directory exists")
-
-    pkg_json = project_root / "package.json"
-    has_smbls_dep = False
-    if pkg_json.is_file():
-        try:
-            pkg = json.loads(pkg_json.read_text(encoding="utf-8"))
-            deps = {**pkg.get("dependencies", {}), **pkg.get("devDependencies", {})}
-            if "smbls" in deps or any(k.startswith("@symbo.ls/") for k in deps):
-                has_smbls_dep = True
-                evidence.append("package.json depends on smbls / @symbo.ls/*")
-        except Exception:
-            pass
-
-    has_cdn_marker = False
-    has_iife_marker = False
-    has_mermaid_marker = False
-    for html in list(project_root.glob("*.html"))[:8]:
-        try:
-            text = html.read_text(encoding="utf-8", errors="ignore")
-        except Exception:
-            continue
-        if "esm.sh/smbls" in text or "esm.sh/@symbo.ls" in text:
-            has_cdn_marker = True
-        if "/smbls.iife" in text or 'window.smbls' in text:
-            has_iife_marker = True
-
-    wrangler = project_root / "wrangler.toml"
-    if wrangler.is_file():
-        try:
-            wt = wrangler.read_text(encoding="utf-8", errors="ignore")
-            if "GATEWAY_URL" in wt or "JSON_PATH" in wt or "mermaid" in wt.lower():
-                has_mermaid_marker = True
-                evidence.append("wrangler.toml configures mermaid gateway")
-        except Exception:
-            pass
-
-    if has_cdn_marker:
-        evidence.append("HTML imports from esm.sh/smbls")
-    if has_iife_marker:
-        evidence.append("HTML loads smbls IIFE bundle")
-
-    has_json_data = any((project_root / "data").glob("*.json")) if (project_root / "data").is_dir() else False
-    if not has_json_data:
-        sj = project_root / "symbols.json"
-        if sj.is_file():
-            try:
-                blob = json.loads(sj.read_text(encoding="utf-8"))
-                if "components" in blob or "pages" in blob:
-                    has_json_data = True
-                    evidence.append("symbols.json contains compiled components/pages JSON")
-            except Exception:
-                pass
-
-    if has_mermaid_marker:
-        env_type = "remote_server"
-    elif has_json_data:
-        env_type = "json_runtime"
-    elif has_symbols_dir and has_smbls_dep:
-        env_type = "local"
-    elif has_cdn_marker or has_iife_marker:
-        env_type = "cdn"
-    elif has_symbols_dir:
-        env_type = "local"
-    else:
-        env_type = "unknown"
-
-    guidance = {
-        "local": "Local Symbols project. Run with `smbls start` (parcel/vite/esbuild/webpack — see bundler field). Push with `smbls push <env>`.",
-        "cdn": "CDN-loaded Symbols. Edit components in your HTML/JS — no build step. See symbols://skills/running-apps for hosted CDN setup.",
-        "json_runtime": "Pre-compiled JSON runtime (frank-built). Components/pages are statically generated. Modify source then re-run frank.",
-        "remote_server": "Remote Symbols server (mermaid). Routing via {project}.{owner}.preview.symbols.app. Edits propagate via `smbls push`.",
-        "unknown": "Could not classify the environment. Inspect file_list manually or ask the user.",
-    }[env_type]
-
-    return {
-        "env_type": env_type,
-        "env_evidence": evidence,
-        "env_guidance": guidance,
-    }
-
-
 @mcp.tool()
 def get_project_context(cwd: str = "") -> str:
     """Read the current Symbols project context — START HERE for any Symbols task.
@@ -2848,20 +1989,12 @@ def get_project_context(cwd: str = "") -> str:
         cwd: Directory to start searching from. Defaults to the MCP server's process cwd.
              Pass an absolute path when the agent's cwd differs from the project root.
     """
-    start = Path(cwd) if cwd else Path.cwd()
-    if not start.exists():
+    ctx = project_context(cwd)
+    if not ctx["found"] and "error" in ctx:
+        return json.dumps({**ctx, "next_step": "Confirm the project path with the user."}, indent=2)
+    if not ctx["found"]:
         return json.dumps({
-            "found": False,
-            "error": f"path does not exist: {start}",
-            "next_step": "Confirm the project path with the user.",
-        }, indent=2)
-
-    found = _find_symbols_json(start)
-    if not found:
-        return json.dumps({
-            "found": False,
-            "searched_from": str(start.resolve()),
-            "env_type": "unknown",
+            **ctx,
             "next_step": (
                 "No symbols.json found in or above this directory. Either: "
                 "(a) the user is not inside a Symbols project — ask them to navigate to one or run `smbls init`; "
@@ -2869,54 +2002,16 @@ def get_project_context(cwd: str = "") -> str:
                 "(c) for auth-required tools, ask the user for the project owner+key, then call `list_projects` after `login`."
             ),
         }, indent=2)
+    if "error" in ctx:
+        return json.dumps({**ctx, "next_step": "Inspect symbols.json manually — it is malformed JSON."}, indent=2)
 
-    try:
-        data = json.loads(found.read_text(encoding="utf-8"))
-    except Exception as e:
-        return json.dumps({
-            "found": True,
-            "resolved_path": str(found),
-            "error": f"failed to parse symbols.json: {e}",
-            "next_step": "Inspect symbols.json manually — it is malformed JSON.",
-        }, indent=2)
-
-    owner = data.get("owner")
-    key = data.get("key")
-    token_present = bool(os.getenv("SYMBOLS_TOKEN"))
-    smblsrc = Path.home() / ".smblsrc"
-    if not token_present and smblsrc.is_file():
-        try:
-            rc = json.loads(smblsrc.read_text(encoding="utf-8"))
-            token_present = bool(rc.get("token"))
-        except Exception:
-            pass
-
-    project_root = found.parent
-    raw_dir = data.get("dir", "./symbols")
-    symbols_dir = (project_root / raw_dir).resolve()
-    env = _detect_env_type(project_root, symbols_dir)
-
-    result: dict = {
-        "found": True,
-        "resolved_path": str(found),
-        "project_root": str(project_root),
-        "symbols_dir": str(symbols_dir) if symbols_dir.exists() else None,
-        "owner": owner,
-        "key": key,
-        "dir": raw_dir,
-        "bundler": data.get("bundler"),
-        "sharedLibraries": data.get("sharedLibraries", []),
-        "brender": bool(data.get("brender")),
-        "api_base": API_BASE,
-        "token_present": token_present,
-        **env,
-    }
-
-    missing = []
-    if not owner:
-        missing.append("owner")
-    if not key:
-        missing.append("key")
+    missing = ctx.pop("missing")
+    token_present = ctx["token_present"]
+    env_keys = ("env_type", "env_evidence", "env_guidance")
+    result: dict = {k: v for k, v in ctx.items() if k not in env_keys + ("token_present",)}
+    result["api_base"] = API_BASE
+    result["token_present"] = token_present
+    result.update({k: ctx[k] for k in env_keys})
 
     if missing:
         result["next_step"] = (
@@ -2944,156 +2039,6 @@ def get_project_context(cwd: str = "") -> str:
     )
 
     return json.dumps(result, indent=2)
-
-
-# ---------------------------------------------------------------------------
-# API helpers
-# ---------------------------------------------------------------------------
-
-API_BASE = os.getenv("SYMBOLS_API_URL", "https://api.symbols.app")
-
-_AUTH_HELP = """To authenticate, provide one of:
-- **token**: JWT from `smbls login` (stored in ~/.smblsrc) or env var SYMBOLS_TOKEN
-- **api_key**: API key (sk_live_...) from your project's integration settings
-
-To get a token:
-1. Run `smbls login` in your terminal, or
-2. Use the `login` tool with your email and password
-
-Your project can be identified by either:
-- **project_id**: MongoDB ObjectId (from project settings or symbols.json)
-- **project_key**: Project key (pr_xxxx, found in symbols.json or project URL)"""
-
-
-def _auth_header(token: str = "", api_key: str = "") -> dict:
-    """Build Authorization header from token or API key."""
-    if api_key:
-        return {"Authorization": f"ApiKey {api_key}", "Content-Type": "application/json"}
-    if token:
-        return {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-    return {}
-
-
-async def _api_request(method: str, path: str, token: str = "", api_key: str = "", body: dict | None = None) -> dict:
-    """Make an authenticated request to the Symbols API.
-
-    All SDK endpoints use /core prefix (e.g. /core/projects, /core/auth/login).
-    """
-    headers = _auth_header(token, api_key)
-    if not headers:
-        return {"success": False, "error": "No credentials provided", "message": _AUTH_HELP}
-    async with httpx.AsyncClient(timeout=30) as client:
-        url = f"{API_BASE}{path}"
-        if method == "POST":
-            resp = await client.post(url, headers=headers, json=body or {})
-        elif method == "GET":
-            resp = await client.get(url, headers=headers)
-        elif method == "PATCH":
-            resp = await client.patch(url, headers=headers, json=body or {})
-        elif method == "DELETE":
-            resp = await client.delete(url, headers=headers)
-        else:
-            raise ValueError(f"Unsupported method: {method}")
-    try:
-        return resp.json()
-    except Exception:
-        return {"success": False, "error": f"HTTP {resp.status_code}", "message": resp.text}
-
-
-def _looks_like_project_key(project: str) -> bool:
-    """True when the identifier is a key (pr_xxxx / slug / owner-slash-key),
-    False when it looks like a raw MongoDB ObjectId. ONE heuristic, shared by
-    `_resolve_project_id` and `_build_push_source` so the two can never
-    disagree about what the caller declared."""
-    return project.startswith("pr_") or not all(c in "0123456789abcdef" for c in project)
-
-
-def _mcp_client_string() -> str:
-    return f"symbols-mcp@{PACKAGE_VERSION}"
-
-
-def _read_cwd_lock_project_id() -> str | None:
-    """The projectId this process's working tree legitimately carries in its
-    `.symbols_local/lock.json` (next to the nearest symbols.json above cwd).
-    Used as proof-of-possession by the server's shared-library push gate —
-    never resolved from the server, only read from disk."""
-    try:
-        found = _find_symbols_json(Path.cwd())
-        if not found:
-            return None
-        lock_path = found.parent / ".symbols_local" / "lock.json"
-        data = json.loads(lock_path.read_text())
-        pid = data.get("projectId")
-        return pid if isinstance(pid, str) and pid.strip() else None
-    except Exception:
-        return None
-
-
-def _build_push_source(project: str) -> dict:
-    """The client half of the server's PushSourceGuard contract
-    (`POST /core/projects/:id/changes` → `body.source`): declare what the
-    CALLER named (never what the server resolved), plus this tree's lock id
-    and a versioned client string. A declared owner/key that mismatches the
-    record is refused server-side (409 push_owner_mismatch/push_key_mismatch);
-    an `isSharedLibrary` record additionally requires the lock id to equal the
-    record's own id, or an explicit forceSharedLibrary (403 otherwise)."""
-    src: dict = {"client": _mcp_client_string()}
-    if project and _looks_like_project_key(project):
-        if "/" in project:
-            owner, _, key = project.partition("/")
-            if owner.strip():
-                src["owner"] = owner.strip()
-            if key.strip():
-                src["key"] = key.strip()
-        else:
-            src["key"] = project.strip()
-    lock_pid = _read_cwd_lock_project_id()
-    if lock_pid:
-        src["lockProjectId"] = lock_pid
-    return src
-
-
-def _ambiguous_key_message(project: str, result: dict) -> str | None:
-    """The answer to a bare key the API finds under more than one owner.
-
-    The by-key routes answer such a key 409 `ambiguous_key` with the owner/key
-    pairs the caller may address, and never pick one. Say so and list them —
-    the assistant names one (`owner/key`) and calls again. None for any other
-    result."""
-    if not isinstance(result, dict) or result.get("error") != "ambiguous_key":
-        return None
-    names = [
-        f"{c['owner']}/{c['key']}"
-        for c in (result.get("candidates") or [])
-        if isinstance(c, dict) and c.get("owner") and c.get("key")
-    ]
-    if names:
-        return (
-            f"Project key '{project}' names more than one project: {', '.join(names)}. "
-            f"Pass the owner too, e.g. '{names[0]}'."
-        )
-    return f"Project key '{project}' names more than one project. Pass it as 'owner/key'."
-
-
-async def _resolve_project_id(project: str, token: str = "", api_key: str = "") -> tuple[str, str | None]:
-    """Resolve a project key (pr_xxxx) or ID to (project_id, error).
-
-    Returns (project_id, None) on success or ("", error_message) on failure.
-    """
-    if not project:
-        return "", "Project identifier is required."
-    # If it looks like a key (starts with pr_ or contains non-hex chars), resolve via API
-    is_key = _looks_like_project_key(project)
-    if is_key:
-        result = await _api_request("GET", f"/core/projects/key/{project}", token=token, api_key=api_key)
-        if result.get("success"):
-            data = result.get("data", {})
-            return data.get("_id", ""), None
-        ambiguous = _ambiguous_key_message(project, result)
-        if ambiguous:
-            return "", ambiguous
-        return "", f"Project '{project}' not found: {result.get('error', 'unknown error')}"
-    return project, None
 
 
 # ---------------------------------------------------------------------------
@@ -3159,23 +2104,20 @@ async def list_projects(
     if not token and not api_key:
         return f"Authentication required.\n\n{_AUTH_HELP}"
 
-    result = await _api_request("GET", "/core/projects", token=token, api_key=api_key)
-
-    if result.get("success"):
-        projects = result.get("data", [])
-        if not projects:
-            return "No projects found. Use `create_project` to create one."
-        lines = ["# Your Projects\n"]
-        for p in projects:
-            name = p.get("name", "Untitled")
-            key = p.get("key", "—")
-            pid = p.get("_id", "")
-            visibility = p.get("visibility", "private")
-            lines.append(f"- **{name}** — key: `{key}`, id: `{pid}`, visibility: {visibility}")
-        return "\n".join(lines)
-    else:
-        error = result.get("error", "Unknown error")
-        return f"Failed to list projects: {error}"
+    try:
+        projects = await _core_api.list_projects(token=token, api_key=api_key)
+    except SymbolsAPIError as e:
+        return f"Failed to list projects: {e.error}"
+    if not projects:
+        return "No projects found. Use `create_project` to create one."
+    lines = ["# Your Projects\n"]
+    for p in projects:
+        name = p.get("name", "Untitled")
+        key = p.get("key", "—")
+        pid = p.get("_id", "")
+        visibility = p.get("visibility", "private")
+        lines.append(f"- **{name}** — key: `{key}`, id: `{pid}`, visibility: {visibility}")
+    return "\n".join(lines)
 
 
 @mcp.tool(structured_output=False)
@@ -3203,25 +2145,18 @@ async def create_project(
     if not token and not api_key:
         return f"Authentication required.\n\n{_AUTH_HELP}"
 
-    body: dict = {"name": name, "visibility": visibility, "language": language}
-    if key:
-        body["key"] = key
-
-    result = await _api_request("POST", "/core/projects", token=token, api_key=api_key, body=body)
-
-    if result.get("success"):
-        data = result.get("data", {})
-        return (
-            f"Project created successfully.\n"
-            f"Name: {data.get('name', name)}\n"
-            f"Key: `{data.get('key', 'unknown')}`\n"
-            f"ID: `{data.get('_id', 'unknown')}`\n\n"
-            f"Use this project key/ID with `save_to_project` to push your components."
-        )
-    else:
-        error = result.get("error", "Unknown error")
-        message = result.get("message", "")
-        return f"Create failed: {error}\n{message}"
+    try:
+        data = await _core_api.create_project(name, key=key, visibility=visibility, language=language,
+                                              token=token, api_key=api_key)
+    except SymbolsAPIError as e:
+        return f"Create failed: {e.error}\n{e.detail}"
+    return (
+        f"Project created successfully.\n"
+        f"Name: {data.get('name', name)}\n"
+        f"Key: `{data.get('key', 'unknown')}`\n"
+        f"ID: `{data.get('_id', 'unknown')}`\n\n"
+        f"Use this project key/ID with `save_to_project` to push your components."
+    )
 
 
 @mcp.tool(structured_output=False)
@@ -3244,37 +2179,25 @@ async def get_project(
     if not token and not api_key:
         return f"Authentication required.\n\n{_AUTH_HELP}"
 
-    is_key = project.startswith("pr_") or not all(c in "0123456789abcdef" for c in project)
-    if is_key:
-        path = f"/core/projects/key/{project}/data?branch={branch}&version=latest"
-    else:
-        path = f"/core/projects/{project}/data?branch={branch}&version=latest"
+    try:
+        data = await _core_api.get_project(project, branch=branch, token=token, api_key=api_key)
+    except SymbolsAPIError as e:
+        return str(e) if e.resolve else f"Failed to get project data: {e.error}"
+    # Summarize the project data
+    components = data.get("components", {})
+    pages = data.get("pages", {})
+    ds = data.get("designSystem", {})
+    state = data.get("state", {})
+    functions = data.get("functions", {})
 
-    result = await _api_request("GET", path, token=token, api_key=api_key)
-
-    if result.get("success"):
-        data = result.get("data", {})
-        # Summarize the project data
-        components = data.get("components", {})
-        pages = data.get("pages", {})
-        ds = data.get("designSystem", {})
-        state = data.get("state", {})
-        functions = data.get("functions", {})
-
-        lines = [f"# Project Data (branch: {branch})\n"]
-        lines.append(f"**Components ({len(components)}):** {', '.join(list(components.keys())[:20]) or 'none'}")
-        lines.append(f"**Pages ({len(pages)}):** {', '.join(list(pages.keys())[:20]) or 'none'}")
-        lines.append(f"**Design System keys:** {', '.join(list(ds.keys())[:15]) or 'none'}")
-        lines.append(f"**State keys:** {', '.join(list(state.keys())[:15]) or 'none'}")
-        lines.append(f"**Functions ({len(functions)}):** {', '.join(list(functions.keys())[:15]) or 'none'}")
-        lines.append(f"\n---\n\nFull data:\n```json\n{json.dumps(data, indent=2, default=str)[:8000]}\n```")
-        return "\n".join(lines)
-    else:
-        ambiguous = _ambiguous_key_message(project, result)
-        if ambiguous:
-            return ambiguous
-        error = result.get("error", "Unknown error")
-        return f"Failed to get project data: {error}"
+    lines = [f"# Project Data (branch: {branch})\n"]
+    lines.append(f"**Components ({len(components)}):** {', '.join(list(components.keys())[:20]) or 'none'}")
+    lines.append(f"**Pages ({len(pages)}):** {', '.join(list(pages.keys())[:20]) or 'none'}")
+    lines.append(f"**Design System keys:** {', '.join(list(ds.keys())[:15]) or 'none'}")
+    lines.append(f"**State keys:** {', '.join(list(state.keys())[:15]) or 'none'}")
+    lines.append(f"**Functions ({len(functions)}):** {', '.join(list(functions.keys())[:15]) or 'none'}")
+    lines.append(f"\n---\n\nFull data:\n```json\n{json.dumps(data, indent=2, default=str)[:8000]}\n```")
+    return "\n".join(lines)
 
 
 @mcp.tool(structured_output=False)
@@ -3345,53 +2268,24 @@ async def save_to_project(
     if not isinstance(changes_data, dict):
         return "Changes must be a JSON object with keys like components, pages, designSystem, state, functions."
 
-    # Resolve project ID
-    project_id, err = await _resolve_project_id(project, token=token, api_key=api_key)
-    if err:
-        return err
-
-    # Build change tuples, granular changes, and orders (mirrors CLI push pipeline)
-    changes_tuples, granular_changes, orders = _build_changes_and_schema(changes_data)
-
-    if not changes_tuples:
-        return "No valid changes found. Include at least one data section (components, pages, designSystem, state, functions, etc.)."
-
-    body: dict = {
-        "changes": changes_tuples,
-        "granularChanges": granular_changes,
-        "orders": orders,
-        "message": message or "Updated via Symbols MCP",
-        "branch": branch,
-        "type": "patch",
-        # PushSourceGuard contract (server PushSourceGuard.js / smbls CLI
-        # pushSync.js): declare the caller's identity + this tree's lock id
-        # so the server can refuse cross-owner replays and unproven
-        # shared-library writes instead of trusting the URL id.
-        "source": _build_push_source(project),
-    }
-    if force_shared_library:
-        body["forceSharedLibrary"] = True
-
-    result = await _api_request(
-        "POST", f"/core/projects/{project_id}/changes",
-        token=token, api_key=api_key, body=body,
-    )
-
-    if result.get("success"):
-        data = result.get("data", {})
-        version = data.get("value", data.get("version", data.get("id", "unknown")))
-        saved_sections = list(changes_data.keys())
-        return (
-            f"Saved to project `{project}` successfully.\n"
-            f"Version: {version}\n"
-            f"Branch: {branch}\n"
-            f"Sections updated: {', '.join(saved_sections)}\n\n"
-            f"Use `publish` to make this version live, or `push` to deploy to an environment."
+    try:
+        data = await _core_api.save_changes(
+            project, changes_data, message=message, branch=branch,
+            force_shared_library=force_shared_library, token=token, api_key=api_key,
         )
-    else:
-        error = result.get("error", "Unknown error")
-        message_text = result.get("message", "")
-        return f"Save failed: {error}\n{message_text}"
+    except SymbolsAPIError as e:
+        return str(e) if e.resolve else f"Save failed: {e.error}\n{e.detail}"
+    except ValueError as e:
+        return str(e)
+    version = data.get("value", data.get("version", data.get("id", "unknown")))
+    saved_sections = list(changes_data.keys())
+    return (
+        f"Saved to project `{project}` successfully.\n"
+        f"Version: {version}\n"
+        f"Branch: {branch}\n"
+        f"Sections updated: {', '.join(saved_sections)}\n\n"
+        f"Use `publish` to make this version live, or `push` to deploy to an environment."
+    )
 
 
 @mcp.tool(structured_output=False)
@@ -3419,26 +2313,11 @@ async def publish(
     if not token and not api_key:
         return f"Authentication required.\n\n{_AUTH_HELP}"
 
-    project_id, err = await _resolve_project_id(project, token=token, api_key=api_key)
-    if err:
-        return err
-
-    body = {"branch": branch}
-    if version:
-        body["version"] = version
-
-    result = await _api_request(
-        "POST", f"/core/projects/{project_id}/publish",
-        token=token, api_key=api_key, body=body,
-    )
-
-    if result.get("success"):
-        data = result.get("data", {})
-        return f"Published successfully.\nVersion: {data.get('value', data.get('id', 'unknown'))}"
-    else:
-        error = result.get("error", "Unknown error")
-        message = result.get("message", "")
-        return f"Publish failed: {error}\n{message}"
+    try:
+        data = await _core_api.publish(project, version=version, branch=branch, token=token, api_key=api_key)
+    except SymbolsAPIError as e:
+        return str(e) if e.resolve else f"Publish failed: {e.error}\n{e.detail}"
+    return f"Published successfully.\nVersion: {data.get('value', data.get('id', 'unknown'))}"
 
 
 @mcp.tool(structured_output=False)
@@ -3470,32 +2349,18 @@ async def push(
     if not token and not api_key:
         return f"Authentication required.\n\n{_AUTH_HELP}"
 
-    project_id, err = await _resolve_project_id(project, token=token, api_key=api_key)
-    if err:
-        return err
-
-    body: dict = {"mode": mode, "branch": branch}
-    if version:
-        body["version"] = version
-
-    result = await _api_request(
-        "POST", f"/core/projects/{project_id}/environments/{environment}/publish",
-        token=token, api_key=api_key, body=body,
+    try:
+        data = await _core_api.push(project, environment=environment, mode=mode, version=version,
+                                    branch=branch, token=token, api_key=api_key)
+    except SymbolsAPIError as e:
+        return str(e) if e.resolve else f"Push failed: {e.error}\n{e.detail}"
+    config = data.get("config", {})
+    return (
+        f"Pushed to {data.get('key', environment)} successfully.\n"
+        f"Mode: {config.get('mode', mode)}\n"
+        f"Version: {config.get('version', 'latest')}\n"
+        f"Branch: {config.get('branch', branch)}"
     )
-
-    if result.get("success"):
-        data = result.get("data", {})
-        config = data.get("config", {})
-        return (
-            f"Pushed to {data.get('key', environment)} successfully.\n"
-            f"Mode: {config.get('mode', mode)}\n"
-            f"Version: {config.get('version', 'latest')}\n"
-            f"Branch: {config.get('branch', branch)}"
-        )
-    else:
-        error = result.get("error", "Unknown error")
-        message = result.get("message", "")
-        return f"Push failed: {error}\n{message}"
 
 
 # ---------------------------------------------------------------------------

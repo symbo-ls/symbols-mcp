@@ -35,6 +35,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 from mcp.types import TextContent
 
 server = importlib.import_module("symbols_mcp.server")
+frank = importlib.import_module("symbols_mcp.core.frank")
 
 ROOT = Path(__file__).resolve().parent.parent
 NODE_SERVER = ROOT / "bin" / "symbols-mcp.cjs"
@@ -217,10 +218,10 @@ async def _python_walk(known):
 @pytest.fixture
 def offline(monkeypatch):
     """audit_component without the frank-audit subprocess or the network."""
-    monkeypatch.setattr(server, "FRANK_AUDIT_URL", None)
-    monkeypatch.setattr(server, "_run_frank_audit",
+    monkeypatch.setattr(frank, "FRANK_AUDIT_URL", None)
+    monkeypatch.setattr(frank, "_run_frank_audit",
                         lambda *a, **k: {"schema": "frank-audit/1.0", "ok": True, "findings": []})
-    monkeypatch.setattr(server, "_structural_checks", lambda code: [])
+    monkeypatch.setattr(frank, "_structural_checks", lambda code: [])
 
 
 def test_the_frames_cover_every_environment():
