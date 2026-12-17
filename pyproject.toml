@@ -18,11 +18,12 @@ dependencies = [
     # has been resolving 2.x against this unbounded spec. Lifting the bound is
     # a PORT (FastMCP -> MCPServer across 28 tools), not a version bump.
     #
-    # FLOOR 1.10.0: the text tools register with
-    # `@mcp.tool(structured_output=False)`; FastMCP.tool takes that argument
-    # from 1.10.0 on, and on 1.9.x the server would die at import with a
-    # TypeError.
-    "mcp[cli]>=1.10.0,<2",
+    # FLOOR 1.30.0: the SSE transport listens on loopback and relies on the
+    # FastMCP constructor turning on its Host / Origin check (DNS rebinding
+    # protection) for a loopback host, as the pinned 1.30.0 line does; an
+    # older 1.x may lack it. (The text tools also need
+    # `@mcp.tool(structured_output=False)`, from 1.10.0 on.)
+    "mcp[cli]>=1.30.0,<2",
     "httpx>=0.27.0",
 
     # TRANSITIVE PIN, not a direct import. mcp[cli] -> pyjwt[crypto] ->
