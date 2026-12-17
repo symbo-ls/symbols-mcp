@@ -172,7 +172,7 @@ Claude.ai supports MCP servers via the **Integrations** panel (Pro / Team / Ente
    - **Type:** `MCP`
    - **Transport:** `SSE` (web requires SSE — see [Transport modes](#transport-modes))
    - **URL:** `https://<your-host>:<port>/sse`
-   - Run the server somewhere reachable: `MCP_TRANSPORT=sse MCP_HOST=0.0.0.0 MCP_PORT=8080 uvx symbols-mcp`
+   - Run the server somewhere reachable, behind your own TLS and access control: `MCP_TRANSPORT=sse MCP_HOST=0.0.0.0 MCP_ALLOW_REMOTE_BIND=1 MCP_PORT=8080 uvx symbols-mcp` (the SSE transport has no authentication; see [Transport modes](#transport-modes))
 
 ### Cursor
 
@@ -708,19 +708,26 @@ Editors spawn the process and talk over stdin/stdout. No network, no port. Used 
 
 ### SSE (self-hosted HTTP)
 
-Run as a long-lived server that any HTTP MCP client can hit:
+Run as a long-lived server that an HTTP MCP client can hit. The SSE transport has no authentication, so it listens on the loopback address by default:
 
 ```bash
-MCP_TRANSPORT=sse MCP_HOST=0.0.0.0 MCP_PORT=8080 uvx symbols-mcp
+MCP_TRANSPORT=sse MCP_PORT=8080 uvx symbols-mcp
 ```
 
-Then connect from claude.ai / a remote client / a custom integration to `http://<host>:8080/sse`.
+Then connect from a local client to `http://127.0.0.1:8080/sse`. To listen on a network address (for claude.ai or another machine), put the server behind your own TLS and access control and opt in explicitly; the server prints a warning line:
+
+```bash
+MCP_TRANSPORT=sse MCP_HOST=0.0.0.0 MCP_ALLOW_REMOTE_BIND=1 MCP_PORT=8080 uvx symbols-mcp
+```
+
+A non-loopback `MCP_HOST` without the opt-in stops the server at start and names the opt-in.
 
 | Env var | Default | Purpose |
 |---|---|---|
 | `MCP_TRANSPORT` | `stdio` | `stdio` or `sse` |
-| `MCP_HOST` | `127.0.0.1` | Bind address for SSE |
+| `MCP_HOST` | `127.0.0.1` | Bind address for SSE (loopback unless `MCP_ALLOW_REMOTE_BIND=1`) |
 | `MCP_PORT` | `8080` | Bind port for SSE |
+| `MCP_ALLOW_REMOTE_BIND` | unset | `1` allows a non-loopback `MCP_HOST` (no authentication: every host that can reach it can call every tool) |
 
 ### Streamable HTTP (hosted worker)
 

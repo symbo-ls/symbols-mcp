@@ -20,6 +20,7 @@ from mcp.server.fastmcp.exceptions import ToolError
 
 from . import credentials
 from .docs_search import DocsIndex
+from .network_bind import BindRefused, sse_bind
 
 # ---------------------------------------------------------------------------
 # frank-audit subprocess bridge
@@ -4045,15 +4046,27 @@ def _print_banner(transport: str, host: str | None = None, port: int | None = No
 def main():
     """Run the Symbols MCP server."""
     transport = os.getenv("MCP_TRANSPORT", "stdio")
-    host = os.getenv("MCP_HOST", "0.0.0.0")
-    port = int(os.getenv("MCP_PORT", "8080"))
     # The Symbols credential is used on stdio only (docs/F1B-STDIO-LOGIN.md, C8).
     credentials.set_transport(transport)
 
     try:
         if transport == "sse":
+            # Loopback by default; a network bind needs MCP_ALLOW_REMOTE_BIND=1
+            # and prints a warning (symbols_mcp/network_bind.py). FastMCP's
+            # run() takes no host/port: they go into its settings.
+            try:
+                host, port, warning = sse_bind(os.environ)
+            except BindRefused as refused:
+                print(refused, file=sys.stderr, flush=True)
+                sys.exit(2)
+            mcp.settings.host, mcp.settings.port = host, port
+            if warning:
+                # FastMCP's DNS rebinding protection allows loopback Host
+                # headers only; the operator chose a network bind.
+                mcp.settings.transport_security = None
+                print(warning, file=sys.stderr, flush=True)
             _print_banner(transport, host, port)
-            mcp.run(transport="sse", host=host, port=port)
+            mcp.run(transport="sse")
         else:
             _print_banner(transport)
             mcp.run(transport="stdio")
