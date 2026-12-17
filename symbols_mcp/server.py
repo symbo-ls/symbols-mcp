@@ -2382,7 +2382,8 @@ def rollback_frankability(symbols_dir: str, op_id: str) -> str:
 
     Returns: JSON with { ok, restored: [...filePaths], opId }.
     """
-    return json.dumps(_run_frank_audit("rollback", op_id, symbols_dir), indent=2)
+    # `frank-audit rollback <dir> <opId>`: the CLI reads the folder first.
+    return json.dumps(_run_frank_audit("rollback", symbols_dir, op_id), indent=2)
 
 
 @mcp.tool()
