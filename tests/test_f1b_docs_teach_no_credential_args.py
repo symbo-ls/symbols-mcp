@@ -34,6 +34,11 @@ FORBIDDEN = [
     re.compile(r"get an access token", re.I),
     re.compile(r"login` tool with", re.I),
     re.compile(r"via `login` tool", re.I),
+    # A command line an agent would fill in with a credential from the chat
+    # (the CLI reference, CLI.md, is served by get_cli_reference).
+    re.compile(r"--password <", re.I),
+    re.compile(r"--token <", re.I),
+    re.compile(r"TOKEN=<", re.I),
 ]
 
 SHIPPED = sorted(

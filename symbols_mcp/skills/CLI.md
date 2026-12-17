@@ -132,12 +132,7 @@ smbls signup                    Create a new Symbols account (opens browser)
 smbls logout                    Sign out (clears local credentials)
 ```
 
-Non-interactive login (CI/MCP/agents):
-
-```
-smbls login --non-interactive --token <token>
-smbls login --non-interactive --email <email> --password <password>
-```
+Sign-in for agents and CI: an agent never asks for a password, token or key in the chat. It asks the user to run `smbls login` in a terminal (browser sign-in), then checks the account with `smbls whoami`. A CI job takes its token from its own secret store: the store sets `SYMBOLS_TOKEN` in the job's environment, and every `smbls` command reads it, with no sign-in command. The `--email` / `--password` and `--token` options of `smbls login` are for a person at a terminal; never put a password or token on a command line that an agent writes or a log shows.
 
 A sign-in saves that API base's profile and leaves the ACTIVE channel as it was — `smbls login --api-base-url https://api.symbols.app` signs in to production without making it the machine's channel, and says which channel stays active. `--use` switches too; the first sign-in on a machine sets it. Login never pins the current directory's project (`.symbols_local/config.json`).
 
@@ -641,11 +636,10 @@ These are **hard requirements** when the CLI is invoked from a non-TTY agent (MC
 1. **Always pass `--non-interactive`.** Without it, any missing required input opens an `inquirer` prompt that blocks forever. The CLI does not auto-answer.
 2. **Always pass `-y, --yes`** for any command that has a "Are you sure?" confirmation gate (publish, delete, restore, project create, github connect, integrations purchase). Different flag from `--non-interactive` — this one APPROVES, that one DISABLES prompts. Every command that writes to the platform prints its target first (`Target: <channel> · <API base> · branch … (from <setting>)`) — `push`, `publish`, `sync`, `collab`, `files upload` / `rm`, `assets upload` / `rm` / `prune` / `sync`, `project environments publish|upsert|update|delete`, `project pipeline promote`, `project branches create|delete` (since cli `<r35 version>`), `project restore`, `project versions publish`, `project update --changes`, and `deploy` with the `symbols` provider (it runs a push) — and the destructive project writes: `project delete`, `project members add|remove|role|invite|invite-link|accept-invite`, `project versions create|update|snapshot`, `project libs add|remove`, `project update --shared-library|--no-shared-library` (or a `--meta` with `isSharedLibrary` / `libraryOptions`), `libs add|link|remove` (unless `--no-cloud-sync`) and `libs mark-shared`. `project create` is not gated. A PRODUCTION target needs `--yes` on the call (a terminal user types `production` instead) — without it the command exits 1 before auth. A `yes` default in `symbols.json` does not confirm production. The write helpers carry the same gate, and a process confirms a target once. `smbls collab --yes` confirms the target only (its initial sync still asks); `smbls start --collab` needs `--yes` without a terminal and passes it to the collab it spawns; `smbls workspace collab --yes` passes it to each child. On `smbls deploy`, `--save` saves the provider as the default; `-y` / `--yes` is the consent there too.
 3. **Pin the channel explicitly** with `SYMBOLS_API_BASE_URL=<url>` on the call. `NODE_ENV` / `SYMBOLS_API_URL` do not move a target that comes from the machine's active channel, and that channel is shared by every shell — another session may have switched it.
-4. **Authenticate via token, not browser.** Agent flows can't open a browser. Use:
+4. **Never take a credential in the chat.** An agent cannot open a browser, and it never asks for a password, token or key. Ask the user to run `smbls login` in a terminal once (the CLI keeps the sign-in), or to set `SYMBOLS_TOKEN` from their secret store in the environment the agent's shell inherits. Then check and run:
    ```bash
-   SYMBOLS_TOKEN=<token> smbls <cmd>
-   # OR pre-login with:
-   smbls login --non-interactive --token <token>
+   smbls whoami          # the account and the channel, before any write
+   smbls <cmd>
    ```
 5. **Always check `--dry-run` first** for destructive ops (publish, delete, restore, env publish). They print the API calls; comparing dry-run output to actual is your safety net.
 6. **Use the granular commands when you need branch logic.** `smbls publish` is one shot; if a step fails midway you have to manually unwind. `push` → `versions publish` → `environments publish` lets you retry just the failing leg.
@@ -653,9 +647,10 @@ These are **hard requirements** when the CLI is invoked from a non-TTY agent (MC
 **Recommended agent invocation skeleton:**
 
 ```bash
-# Set channel + auth once per session
+# Channel once per session. Auth is the user's own `smbls login` (or the
+# SYMBOLS_TOKEN their secret store sets), never a value typed in the chat.
 export SYMBOLS_API_BASE_URL=https://dev.api.symbols.app
-export SYMBOLS_TOKEN=<from-secret-store>
+smbls whoami
 
 # Then run with hard non-interactive + auto-confirm:
 smbls push --non-interactive --yes
@@ -663,7 +658,7 @@ smbls publish --non-interactive --yes --env staging
 smbls project versions list --non-interactive
 ```
 
-If a command fails because of authentication, the CLI exits with `code: 'AUTH_REQUIRED'` (see `helpers/authEnsure.js:265-322`). Agents should treat this as a hard stop — re-running with the same env will re-fail. Re-issue the token via the secrets system, then retry.
+If a command fails because of authentication, the CLI exits with `code: 'AUTH_REQUIRED'` (see `helpers/authEnsure.js:265-322`). Agents should treat this as a hard stop — re-running with the same env will re-fail. Ask the user to sign in again (`smbls login` in a terminal) or to renew the token in their secret store, then retry.
 
 ---
 
