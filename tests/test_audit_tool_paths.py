@@ -34,7 +34,13 @@ def lay(tmp_path, monkeypatch):
     assert not above, f"a symbols.json above the temp folder makes every path a project path: {above}"
     start = tmp_path / "start"
     (start / "work").mkdir(parents=True)
-    project = tmp_path / "project"
+    # The project lives below the start folder: fix / verify / apply-edits work
+    # only there (tests/test_code_running_tools.py). `other` is a project
+    # outside it, for the read-only tools.
+    project = start / "project"
+    other = tmp_path / "other"
+    (other / "symbols").mkdir(parents=True)
+    (other / "symbols.json").write_text('{"owner": "o", "key": "other"}')
     components = project / "symbols" / "components"
     components.mkdir(parents=True)
     (project / "symbols.json").write_text('{"owner": "o", "key": "k"}')
@@ -54,7 +60,7 @@ def lay(tmp_path, monkeypatch):
 
     monkeypatch.setattr(server, "_run_frank_audit", recorder)
     return SimpleNamespace(start=start, project=project, symbols=project / "symbols",
-                           components=components, outside=outside, calls=calls)
+                           components=components, outside=outside, other=other, calls=calls)
 
 
 def call(name, args):
@@ -85,7 +91,7 @@ def dir_tools(symbols_dir):
 @pytest.mark.parametrize("shape", ["dotdot", "symlink-out", "absolute-outside", "relative-up"])
 def test_a_folder_outside_is_refused_by_every_audit_tool(lay, shape):
     symbols_dir = {
-        "dotdot": f"{lay.symbols}/../../outside",
+        "dotdot": f"{lay.symbols}/../../../outside",
         "symlink-out": str(lay.symbols / "out"),
         "absolute-outside": str(lay.outside),
         "relative-up": "../outside",
@@ -99,7 +105,7 @@ def test_a_folder_outside_is_refused_by_every_audit_tool(lay, shape):
 
 def test_an_op_path_outside_is_refused(lay):
     cases = [
-        {"kind": "removeImport", "file": f"{lay.symbols}/../../outside/target.js",
+        {"kind": "removeImport", "file": f"{lay.symbols}/../../../outside/target.js",
          "specifier": "x", "source": "y"},
         {"kind": "removeImport", "file": str(lay.components / "Link.js"),
          "specifier": "x", "source": "y"},
@@ -148,6 +154,11 @@ def test_a_project_path_keeps_working(lay):
     for name, args in dir_tools(str(lay.symbols)):
         answer = call(name, args)
         assert not refused(answer), (name, answer)
+    # The read-only tools also take a project outside the start folder.
+    for name, args in dir_tools(str(lay.other / "symbols")):
+        if name in ("verify_frankability", "apply_frankability_edit_ops"):
+            continue  # these run the project's code: start folder only
+        assert not refused(call(name, args)), name
     # A folder below the start folder needs no symbols.json; a relative one too.
     for symbols_dir in (str(lay.start / "work"), "work"):
         assert not refused(call("verify_frankability", {"symbols_dir": symbols_dir}))

@@ -76,6 +76,26 @@ def allowed_root(symbols_dir, start_dir) -> Path:
     raise _refusal(symbols_dir, "folder")
 
 
+def start_root(symbols_dir, start_dir) -> Path:
+    """The start folder, when `symbols_dir` lies below it (realpath); else PathRefused.
+
+    For the tools that run the project's own code (frank-audit `fix`,
+    `verify`, `apply-edits` bundle the project and load it): a folder that
+    holds symbols.json is not enough, the folder must be below the folder this
+    server was started in. A start folder that is the filesystem root or the
+    home folder allows none.
+    """
+    start = _start_root(start_dir)
+    if _usable(symbols_dir) and start is not None and _is_inside(_real(symbols_dir), start):
+        return start
+    raise PathRefused(
+        f"Refused: the folder {symbols_dir!r} is not below the folder this server was "
+        "started in. fix, verify and apply-edits run the project's own code, so they "
+        "work only there; start the server from a project you trust. The read-only "
+        "audit tools take any folder inside a Symbols project (one that holds symbols.json)."
+    )
+
+
 def check_ops(ops, root: Path) -> None:
     """PathRefused when any op path resolves outside `root`."""
     items = ops.get("ops") if isinstance(ops, dict) else ops

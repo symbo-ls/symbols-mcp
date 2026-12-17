@@ -50,6 +50,15 @@ def _audit_root(symbols_dir) -> tuple[Path | None, str | None]:
     except audit_paths.PathRefused as refused:
         return None, json.dumps(audit_paths.refusal_payload(refused), indent=2)
 
+
+def _code_run_root(symbols_dir) -> tuple[Path | None, str | None]:
+    """Like `_audit_root`, for the tools that run the project's own code
+    (frank-audit fix / verify / apply-edits): below the start folder only."""
+    try:
+        return audit_paths.start_root(symbols_dir, _START_DIR), None
+    except audit_paths.PathRefused as refused:
+        return None, json.dumps(audit_paths.refusal_payload(refused), indent=2)
+
 def _run_frank_audit(*args, stdin_data=None, timeout=120):
     """Shell out to frank-audit CLI. Returns parsed JSON dict.
 
@@ -2075,7 +2084,8 @@ async def audit_and_fix_frankability(
     """
     if mode not in ("report", "safe-fix", "full"):
         return json.dumps({"ok": False, "error": {"code": "E_BAD_MODE", "message": "mode must be 'report' | 'safe-fix' | 'full'"}})
-    _, refused = _audit_root(symbols_dir)
+    # 'report' only reads; 'safe-fix' / 'full' run the project's own code.
+    _, refused = _audit_root(symbols_dir) if mode == "report" else _code_run_root(symbols_dir)
     if refused:
         return refused
 
@@ -2231,8 +2241,9 @@ async def _run_llm_prescription_round(symbols_dir: str, rx: dict, ctx) -> dict:
     if not isinstance(ops, list) or not ops:
         return {"prescriptionId": rx_id, "status": "error", "reason": "LLM emitted no ops"}
 
-    # Every op path must stay inside the project root (symbols_mcp/audit_paths.py).
-    root, refused = _audit_root(symbols_dir)
+    # apply-edits runs the project's own code: below the start folder only, and
+    # every op path inside it (symbols_mcp/audit_paths.py).
+    root, refused = _code_run_root(symbols_dir)
     if refused:
         return {"prescriptionId": rx_id, "status": "error", "reason": json.loads(refused)["error"]["message"]}
     try:
@@ -2350,7 +2361,8 @@ def apply_frankability_edit_ops(symbols_dir: str, ops_json: str) -> str:
     Returns: JSON with applied/skipped/rolledBack/baseline/finalState.
     """
     import tempfile
-    root, refused = _audit_root(symbols_dir)
+    # apply-edits runs the project's own code: below the start folder only.
+    root, refused = _code_run_root(symbols_dir)
     if refused:
         return refused
     try:
@@ -2401,8 +2413,11 @@ def verify_frankability(symbols_dir: str) -> str:
         isFrankable false, bundleError, projectSize 0, one residualIssues
         entry { kind: 'toJSON-failed', error }, no fixedIssues.
       - The CLI could not run: { schema, ok: false, error: { code, message, ... } }.
+
+    verify runs the project's own code (frank bundles and loads it), so it
+    works only below the folder this server was started in.
     """
-    _, refused = _audit_root(symbols_dir)
+    _, refused = _code_run_root(symbols_dir)
     if refused:
         return refused
     return json.dumps(_run_frank_audit("verify", symbols_dir), indent=2)
