@@ -18,7 +18,7 @@ import httpx
 from mcp.server.fastmcp import FastMCP, Context
 from mcp.server.fastmcp.exceptions import ToolError
 
-from . import credentials
+from . import audit_paths, credentials
 from .docs_search import DocsIndex
 from .network_bind import BindRefused, sse_bind
 
@@ -34,6 +34,20 @@ from .network_bind import BindRefused, sse_bind
 
 FRANK_AUDIT_BIN = os.getenv("FRANK_AUDIT_BIN", "frank-audit")
 FRANK_AUDIT_URL = os.getenv("FRANK_AUDIT_URL")  # optional HTTP fallback
+
+# The folder this server was started in: with a Symbols project folder (one
+# that holds symbols.json), the only roots the frankability tools may use
+# (symbols_mcp/audit_paths.py).
+_START_DIR = Path.cwd().resolve()
+
+
+def _audit_root(symbols_dir) -> tuple[Path | None, str | None]:
+    """(root, None) for a folder the frankability tools may use, else
+    (None, the frank-audit/1.0 refusal to answer with)."""
+    try:
+        return audit_paths.allowed_root(symbols_dir, _START_DIR), None
+    except audit_paths.PathRefused as refused:
+        return None, json.dumps(audit_paths.refusal_payload(refused), indent=2)
 
 def _run_frank_audit(*args, stdin_data=None, timeout=120):
     """Shell out to frank-audit CLI. Returns parsed JSON dict.
@@ -2060,6 +2074,9 @@ async def audit_and_fix_frankability(
     """
     if mode not in ("report", "safe-fix", "full"):
         return json.dumps({"ok": False, "error": {"code": "E_BAD_MODE", "message": "mode must be 'report' | 'safe-fix' | 'full'"}})
+    _, refused = _audit_root(symbols_dir)
+    if refused:
+        return refused
 
     audit_result = _run_frank_audit("audit", symbols_dir)
     if audit_result.get("ok") is False:
@@ -2213,6 +2230,15 @@ async def _run_llm_prescription_round(symbols_dir: str, rx: dict, ctx) -> dict:
     if not isinstance(ops, list) or not ops:
         return {"prescriptionId": rx_id, "status": "error", "reason": "LLM emitted no ops"}
 
+    # Every op path must stay inside the project root (symbols_mcp/audit_paths.py).
+    root, refused = _audit_root(symbols_dir)
+    if refused:
+        return {"prescriptionId": rx_id, "status": "error", "reason": json.loads(refused)["error"]["message"]}
+    try:
+        audit_paths.check_ops(ops, root)
+    except audit_paths.PathRefused as outside:
+        return {"prescriptionId": rx_id, "status": "error", "reason": str(outside)}
+
     # Special case: single skip op
     if len(ops) == 1 and ops[0].get("kind") == "skip":
         return {
@@ -2297,6 +2323,9 @@ def prescribe_frankability_fixes(symbols_dir: str) -> str:
 
     Returns: JSON with schema version, opId, list of prescriptions.
     """
+    _, refused = _audit_root(symbols_dir)
+    if refused:
+        return refused
     return json.dumps(_run_frank_audit("prescriptions", symbols_dir), indent=2)
 
 
@@ -2320,10 +2349,18 @@ def apply_frankability_edit_ops(symbols_dir: str, ops_json: str) -> str:
     Returns: JSON with applied/skipped/rolledBack/baseline/finalState.
     """
     import tempfile
+    root, refused = _audit_root(symbols_dir)
+    if refused:
+        return refused
     try:
         ops = json.loads(ops_json)
     except json.JSONDecodeError as e:
         return json.dumps({"ok": False, "error": {"code": "E_BAD_JSON", "message": f"ops_json is not valid JSON: {e}"}})
+    # Every op path must stay inside the project root (symbols_mcp/audit_paths.py).
+    try:
+        audit_paths.check_ops(ops, root)
+    except audit_paths.PathRefused as outside:
+        return json.dumps(audit_paths.refusal_payload(outside), indent=2)
     # Write to temp file for the CLI
     with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as tmp:
         json.dump(ops, tmp)
@@ -2364,6 +2401,9 @@ def verify_frankability(symbols_dir: str) -> str:
         entry { kind: 'toJSON-failed', error }, no fixedIssues.
       - The CLI could not run: { schema, ok: false, error: { code, message, ... } }.
     """
+    _, refused = _audit_root(symbols_dir)
+    if refused:
+        return refused
     return json.dumps(_run_frank_audit("verify", symbols_dir), indent=2)
 
 
@@ -2382,6 +2422,13 @@ def rollback_frankability(symbols_dir: str, op_id: str) -> str:
 
     Returns: JSON with { ok, restored: [...filePaths], opId }.
     """
+    _, refused = _audit_root(symbols_dir)
+    if refused:
+        return refused
+    try:
+        audit_paths.check_op_id(op_id)  # a name, never a path
+    except audit_paths.PathRefused as bad_id:
+        return json.dumps(audit_paths.refusal_payload(bad_id), indent=2)
     # `frank-audit rollback <dir> <opId>`: the CLI reads the folder first.
     return json.dumps(_run_frank_audit("rollback", symbols_dir, op_id), indent=2)
 
@@ -2395,6 +2442,9 @@ def snapshots_frankability(symbols_dir: str) -> str:
 
     Returns: JSON with { ok, opIds: [{ opId, timestamp, files }] }.
     """
+    _, refused = _audit_root(symbols_dir)
+    if refused:
+        return refused
     return json.dumps(_run_frank_audit("snapshots", symbols_dir), indent=2)
 
 
@@ -2413,6 +2463,9 @@ def frankability_log(symbols_dir: str, limit: int = 50) -> str:
 
     Returns: JSON with { ok, entries: [...] }.
     """
+    _, refused = _audit_root(symbols_dir)
+    if refused:
+        return refused
     return json.dumps(_run_frank_audit("log", "--limit", str(limit), symbols_dir), indent=2)
 
 

@@ -54,6 +54,8 @@ const {
 } = require('@symbo.ls/mcp/lib/audit')
 ```
 
+The audit, fix and edit tools (`audit_and_fix_frankability`, `apply_frankability_edit_ops`, `rollback_frankability`, …) use only folders inside a Symbols project: run the server from a Symbols project, or pass a path inside one (a folder that holds `symbols.json`, or below it); any other path is refused.
+
 Findings drift vs the old regex output is expected and correct — frank-audit detects more issues with higher accuracy. Field names stay the same (file, line, rule, severity, category, snippet, suggested_fix). To inspect the rule registry, query frank-audit directly: `npx frank-audit explain <id>`.
 
 ### Project Management & Publishing
