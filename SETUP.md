@@ -47,7 +47,12 @@ Pick whichever runtime you have already. The server is the same Python package e
 | pip / Python ≥ 3.10 | https://www.python.org/downloads/ | `pip install symbols-mcp` |
 | Node.js ≥ 18 | https://nodejs.org/ | `npx @symbo.ls/mcp` |
 
-No API keys are required for the documentation/audit/generation tools. Project-management tools (`login`, `save_to_project`, `publish`, `push`) need a free Symbols.app account.
+No API keys are required for the documentation/audit/generation tools. Project-management tools (`list_projects`, `get_project`, `save_to_project`, `publish`, `push`) need a free Symbols.app account, connected **outside the chat**:
+
+- run `smbls login` in a terminal (the Symbols CLI sign-in; the server reads it for its own API host), or
+- set `SYMBOLS_TOKEN` (or `SYMBOLS_API_KEY` for an integration key) in the server's `env` block of your MCP client config, then restart the server. The Claude Desktop bundle has a "Symbols token" setting for this.
+
+No tool takes a password, token or key, and no tool answer contains one. `login` takes no arguments: it names the connected account, or gives these steps. Over the SSE transport the project tools use no credential.
 
 ---
 
@@ -687,7 +692,7 @@ This bypasses any editor-side MCP wiring — useful for diagnosing "tools not lo
 | Generate a component | `generate_component(description, name)` | (n/a) |
 | Convert React/HTML | `convert_react(code)` / `convert_html(code)` | (n/a) |
 | Push to platform | `save_to_project` + `publish` + `push` | `smbls publish` |
-| Login | `login(email, password)` | `smbls login` |
+| Connect an account | `smbls login` in a terminal (or `SYMBOLS_TOKEN` in the server env), then `login()` to check | `smbls login` |
 
 The MCP tools are universal across editors. The shell column is your fallback when no MCP is available.
 

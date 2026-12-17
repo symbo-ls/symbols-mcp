@@ -5,6 +5,18 @@ const path = require('path')
 const readline = require('readline')
 const https = require('https')
 const http = require('http')
+const os = require('os')
+
+// Every variable that can hold a Symbols secret: kept out of child processes
+// and out of every answer (docs/F1B-STDIO-LOGIN.md).
+const SECRET_ENV = ['SYMBOLS_TOKEN', 'SMBLS_TOKEN', 'SYMBOLS_API_KEY', 'SYMBOLS_REFRESH_TOKEN',
+  'SYMBOLS_CLI_SESSION_KEY', 'SMBLS_CLI_SESSION_KEY', 'PLUGIN_CLI_SESSION_KEY']
+
+function childEnv () {
+  const env = { ...process.env }
+  for (const name of SECRET_ENV) delete env[name]
+  return env
+}
 
 // ---------------------------------------------------------------------------
 // Subcommand dispatch — `npx @symbo.ls/mcp <subcommand>` shortcuts.
@@ -31,7 +43,7 @@ const http = require('http')
     process.stderr.write(`✗ subcommand target missing: ${target}\n`)
     process.exit(2)
   }
-  const result = require('node:child_process').spawnSync('node', [target, ...argv.slice(1)], { stdio: 'inherit' })
+  const result = require('node:child_process').spawnSync('node', [target, ...argv.slice(1)], { stdio: 'inherit', env: childEnv() })
   process.exit(result.status === null ? 1 : result.status)
 })()
 
@@ -48,6 +60,127 @@ const PACKAGE_VERSION = (() => {
   }
 })()
 const API_BASE = process.env.SYMBOLS_API_URL || 'https://api.symbols.app'
+
+// ---------------------------------------------------------------------------
+// Credential (docs/F1B-STDIO-LOGIN.md). No tool takes one. The server reads it
+// on each call from its own environment (SYMBOLS_TOKEN, then SMBLS_TOKEN;
+// SYMBOLS_API_KEY for an integration key), else from the Symbols CLI sign-in
+// in $HOME/.smblsrc — the profile of THIS server's API base, nothing else.
+// Read only. Every value the server can see is redacted from every answer.
+// ---------------------------------------------------------------------------
+
+const TOKEN_ENV = ['SYMBOLS_TOKEN', 'SMBLS_TOKEN']
+const API_KEY_ENV = 'SYMBOLS_API_KEY'
+const TOKEN_FIELDS = ['authToken', 'token', 'accessToken', 'jwt'] // the CLI's order
+const SECRET_FIELDS = [...TOKEN_FIELDS, 'refreshToken', 'cliSessionKey']
+const CREDENTIAL_ARGS = new Set(['password', 'token', 'api_key', 'apikey', 'access_token',
+  'accesstoken', 'refresh_token', 'refreshtoken', 'jwt', 'secret'])
+const DEFAULT_API_BASE = 'https://api.symbols.app'
+const REDACTED = '[redacted]'
+const MIN_SECRET_LEN = 8 // shorter strings are not credentials and would mangle text
+
+const SETUP_STEPS = 'To connect a Symbols account, set it up outside this chat:\n' +
+  '1. Run `smbls login` in a terminal (the Symbols CLI sign-in), then call `login` again.\n' +
+  '2. Or set `SYMBOLS_TOKEN` (or `SYMBOLS_API_KEY` for an integration key) in the `env` ' +
+  'block of this server in your MCP client config, then restart the server.\n' +
+  'Never paste a password, token or key into the chat.'
+
+function refusalText (names) {
+  return `This tool takes no credential argument (sent: ${names.join(', ')}). ` +
+    'The Symbols MCP server reads the credential from its own environment or from ' +
+    'the Symbols CLI sign-in, never from the chat. Treat a value already sent in a ' +
+    `chat as exposed.\n\n${SETUP_STEPS}`
+}
+
+function normalizeBase (url) {
+  if (!url || typeof url !== 'string') return ''
+  const s = url.trim()
+  const m = /^([a-z][a-z0-9+.-]*):\/\/([^/?#]+)([^?#]*)/i.exec(s)
+  if (!m) return s.replace(/\/+$/, '')
+  return `${m[1].toLowerCase()}://${m[2].toLowerCase()}${m[3].replace(/\/+$/, '')}`
+}
+
+function envValue (name) {
+  const v = (process.env[name] || '').trim()
+  // A desktop host that leaves an unset setting as its placeholder.
+  return v.startsWith('${') && v.endsWith('}') ? '' : v
+}
+
+function loadCliConfig () {
+  try {
+    const data = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.smblsrc'), 'utf8'))
+    return data && typeof data === 'object' && !Array.isArray(data) ? data : {}
+  } catch (_) {
+    return {}
+  }
+}
+
+function firstToken (record) {
+  for (const field of TOKEN_FIELDS) {
+    const v = record && record[field]
+    if (typeof v === 'string' && v.trim()) return v.trim()
+  }
+  return ''
+}
+
+function cliToken (state, apiBase) {
+  const want = normalizeBase(apiBase)
+  if (state.profiles && typeof state.profiles === 'object') {
+    for (const [key, record] of Object.entries(state.profiles)) {
+      if (record && typeof record === 'object' && normalizeBase(key) === want) return firstToken(record)
+    }
+    return ''
+  }
+  // Legacy flat shape: one token, for its apiBaseUrl (the CLI's default when unset).
+  return normalizeBase(state.apiBaseUrl || DEFAULT_API_BASE) === want ? firstToken(state) : ''
+}
+
+function resolveCredential () {
+  for (const name of TOKEN_ENV) {
+    const v = envValue(name)
+    if (v) return { kind: 'token', value: v, source: 'environment' }
+  }
+  const key = envValue(API_KEY_ENV)
+  if (key) return { kind: 'api_key', value: key, source: 'environment' }
+  const token = cliToken(loadCliConfig(), API_BASE)
+  if (token) return { kind: 'token', value: token, source: 'CLI sign-in' }
+  return null
+}
+
+function knownSecrets () {
+  const found = new Set(SECRET_ENV.map(name => (process.env[name] || '').trim()))
+  const state = loadCliConfig()
+  const collect = record => {
+    if (!record || typeof record !== 'object') return
+    for (const field of SECRET_FIELDS) if (typeof record[field] === 'string') found.add(record[field].trim())
+  }
+  collect(state)
+  if (state.profiles && typeof state.profiles === 'object') Object.values(state.profiles).forEach(collect)
+  if (state.cliSessionKeys && typeof state.cliSessionKeys === 'object') {
+    for (const v of Object.values(state.cliSessionKeys)) if (typeof v === 'string') found.add(v.trim())
+  }
+  return [...found].filter(v => v.length >= MIN_SECRET_LEN).sort((a, b) => b.length - a.length)
+}
+
+const SECRET_SHAPES = [
+  [/\b(bearer|apikey)(\s+)[A-Za-z0-9._~+/=-]{8,}/gi, `$1$2${REDACTED}`],
+  [/\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}/g, REDACTED],
+  [/\bsk_(?:live|test)_[A-Za-z0-9]{8,}/g, REDACTED]
+]
+
+// `text` with each known credential value replaced; with `shapes`, also any
+// bearer / API-key / JWT shape (for error texts and stderr lines).
+function redact (text, { shapes = false, secrets } = {}) {
+  if (typeof text !== 'string' || !text) return text
+  for (const v of (secrets || knownSecrets())) if (text.includes(v)) text = text.split(v).join(REDACTED)
+  if (shapes) for (const [rx, rep] of SECRET_SHAPES) text = text.replace(rx, rep)
+  return text
+}
+
+function credentialArgs (args) {
+  if (!args || typeof args !== 'object') return []
+  return Object.keys(args).filter(k => CREDENTIAL_ARGS.has(String(k).toLowerCase())).sort()
+}
 
 // ---------------------------------------------------------------------------
 // Helpers — skills
@@ -949,15 +1082,12 @@ function searchDocs (query, maxResults = 3) {
 // Helpers — API
 // ---------------------------------------------------------------------------
 
-const AUTH_HELP = `To authenticate, provide one of:
-- **token**: JWT from \`smbls login\` (stored in ~/.smblsrc) or env var SYMBOLS_TOKEN
-- **api_key**: API key (sk_live_...) from your project's integration settings
+const AUTH_HELP = SETUP_STEPS
 
-To get a token:
-1. Run \`smbls login\` in your terminal, or
-2. Use the \`login\` tool with your email and password`
-
-function apiRequest(method, urlPath, { token, apiKey, body } = {}) {
+// A request with the server's own credential. A failure answers with the
+// API's own `error` / `message` only, each with any credential removed; a
+// non-JSON answer becomes `HTTP <status>`, its body never passed on.
+function apiRequest(method, urlPath, { cred, body } = {}) {
   return new Promise((resolve, reject) => {
     const url = new URL(API_BASE + urlPath)
     const isHttps = url.protocol === 'https:'
@@ -968,8 +1098,7 @@ function apiRequest(method, urlPath, { token, apiKey, body } = {}) {
       method,
       headers: { 'Content-Type': 'application/json' }
     }
-    if (apiKey) options.headers['Authorization'] = `ApiKey ${apiKey}`
-    else if (token) options.headers['Authorization'] = `Bearer ${token}`
+    if (cred) options.headers['Authorization'] = `${cred.kind === 'api_key' ? 'ApiKey' : 'Bearer'} ${cred.value}`
 
     const payload = body ? JSON.stringify(body) : null
     if (payload) options.headers['Content-Length'] = Buffer.byteLength(payload)
@@ -978,8 +1107,15 @@ function apiRequest(method, urlPath, { token, apiKey, body } = {}) {
       let data = ''
       res.on('data', chunk => { data += chunk })
       res.on('end', () => {
-        try { resolve(JSON.parse(data)) }
-        catch { resolve({ success: false, error: `HTTP ${res.statusCode}`, message: data }) }
+        let parsed
+        try { parsed = JSON.parse(data) } catch { return resolve({ success: false, error: `HTTP ${res.statusCode}` }) }
+        if (parsed && typeof parsed === 'object' && !parsed.success) {
+          const secrets = cred ? [...knownSecrets(), cred.value] : knownSecrets()
+          for (const field of ['error', 'message']) {
+            if (typeof parsed[field] === 'string') parsed[field] = redact(parsed[field], { shapes: true, secrets })
+          }
+        }
+        resolve(parsed)
       })
     })
     req.on('error', err => reject(err))
@@ -989,9 +1125,11 @@ function apiRequest(method, urlPath, { token, apiKey, body } = {}) {
   })
 }
 
-function requireAuth(token, apiKey) {
-  if (!token && !apiKey) return `Authentication required.\n\n${AUTH_HELP}`
-  return null
+// { cred } or { error: the answer to give }. Project tools take no credential
+// argument: the server uses its own.
+function projectCredential () {
+  const cred = resolveCredential()
+  return cred ? { cred } : { error: `Authentication required.\n\n${AUTH_HELP}` }
 }
 
 // A bare key the API finds under more than one owner answers 409
@@ -1008,11 +1146,11 @@ function ambiguousKeyMessage(project, result) {
     : `Project key '${project}' names more than one project. Pass it as 'owner/key'.`
 }
 
-async function resolveProjectId(project, token, apiKey) {
+async function resolveProjectId(project, cred) {
   if (!project) return { id: '', error: 'Project identifier is required.' }
   const isKey = project.startsWith('pr_') || !/^[0-9a-f]+$/.test(project)
   if (isKey) {
-    const result = await apiRequest('GET', `/core/projects/key/${project}`, { token, apiKey })
+    const result = await apiRequest('GET', `/core/projects/key/${project}`, { cred })
     if (result.success) return { id: result.data?._id || '', error: null }
     const ambiguous = ambiguousKeyMessage(project, result)
     if (ambiguous) return { id: '', error: ambiguous }
@@ -1522,26 +1660,13 @@ const TOOLS = [
   },
   {
     name: 'login',
-    description: 'Log in to the Symbols platform and get an access token for project operations.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        email: { type: 'string', description: 'Symbols account email address' },
-        password: { type: 'string', description: 'Symbols account password' }
-      },
-      required: ['email', 'password']
-    }
+    description: 'Show which Symbols account this server uses, or how to connect one. Takes no arguments and never asks for a password, token or key: the server reads its credential outside the chat (SYMBOLS_TOKEN / SYMBOLS_API_KEY in its env, or the Symbols CLI sign-in from `smbls login`).',
+    inputSchema: { type: 'object', properties: {} }
   },
   {
     name: 'list_projects',
-    description: 'List the user\'s Symbols projects (names, keys, IDs) to choose from.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        token: { type: 'string', description: 'JWT access token from login' },
-        api_key: { type: 'string', description: 'API key (sk_live_...)' }
-      }
-    }
+    description: 'List the user\'s Symbols projects (names, keys, IDs) to choose from. Uses this server\'s Symbols credential (see `login`).',
+    inputSchema: { type: 'object', properties: {} }
   },
   {
     name: 'create_project',
@@ -1551,8 +1676,6 @@ const TOOLS = [
       properties: {
         name: { type: 'string', description: 'Project display name' },
         key: { type: 'string', description: 'Project key (pr_xxxx format). Auto-generated if empty' },
-        token: { type: 'string', description: 'JWT access token from login' },
-        api_key: { type: 'string', description: 'API key (sk_live_...)' },
         visibility: { type: 'string', description: 'private, public, or password-protected', default: 'private' }
       },
       required: ['name']
@@ -1565,8 +1688,6 @@ const TOOLS = [
       type: 'object',
       properties: {
         project: { type: 'string', description: 'Project key (pr_xxxx) or project ID' },
-        token: { type: 'string', description: 'JWT access token from login' },
-        api_key: { type: 'string', description: 'API key (sk_live_...)' },
         branch: { type: 'string', description: 'Branch to read from', default: 'main' }
       },
       required: ['project']
@@ -1580,8 +1701,6 @@ const TOOLS = [
       properties: {
         project: { type: 'string', description: 'Project key (pr_xxxx) or project ID' },
         changes: { type: 'string', description: 'JSON string with project data: { components: {...}, pages: {...}, designSystem: {...}, state: {...}, functions: {...} }' },
-        token: { type: 'string', description: 'JWT access token from login' },
-        api_key: { type: 'string', description: 'API key (sk_live_...)' },
         message: { type: 'string', description: 'Version commit message' },
         branch: { type: 'string', description: 'Branch to save to', default: 'main' }
       },
@@ -1595,8 +1714,6 @@ const TOOLS = [
       type: 'object',
       properties: {
         project: { type: 'string', description: 'Project key (pr_xxxx) or project ID' },
-        token: { type: 'string', description: 'JWT access token from login' },
-        api_key: { type: 'string', description: 'API key (sk_live_...)' },
         version: { type: 'string', description: 'Version string or ID. Empty for latest' },
         branch: { type: 'string', description: 'Branch to publish from', default: 'main' }
       },
@@ -1610,8 +1727,6 @@ const TOOLS = [
       type: 'object',
       properties: {
         project: { type: 'string', description: 'Project key (pr_xxxx) or project ID' },
-        token: { type: 'string', description: 'JWT access token from login' },
-        api_key: { type: 'string', description: 'API key (sk_live_...)' },
         environment: { type: 'string', description: 'Target environment key', default: 'production' },
         mode: { type: 'string', description: 'Deploy mode: latest, published, version, or branch', default: 'published' },
         version: { type: 'string', description: 'Version string when mode is "version"' },
@@ -1735,24 +1850,34 @@ async function handleTool(name, args) {
     return `# Converted to Platform JSON\n\n**Section:** ${sections.join(', ')}\n**Items:** ${items.join(', ') || 'default export'}\n\n\`\`\`json\n${output}\n\`\`\`\n\nThis JSON is ready to use with \`save_to_project\`. Pass the JSON object above as the \`changes\` parameter.\n\n**Full flow:**\n1. \`convert_to_json\` (done) → structured JSON\n2. \`save_to_project\` → push to platform (creates new version)\n3. \`publish\` → make version live\n4. \`push\` → deploy to environment (production/staging/dev)`
   }
 
-  // login
+  // login — names the account this server uses, or gives the setup steps.
+  // Takes no arguments; never returns a credential (docs/F1B-STDIO-LOGIN.md).
   if (name === 'login') {
-    const result = await apiRequest('POST', '/core/auth/login', {
-      body: { email: args.email, password: args.password }
-    })
-    if (result.success) {
-      const { tokens = {}, user = {} } = result.data || {}
-      const token = tokens.accessToken || ''
-      return `Logged in as ${user.name || user.email || 'unknown'}.\nToken: ${token}\nExpires: ${tokens.accessTokenExp?.expiresAt || 'unknown'}\n\nUse this token with project, save, publish and push tools.`
+    const active = loadCliConfig().currentApiBaseUrl
+    const note = typeof active === 'string' && active && normalizeBase(active) !== normalizeBase(API_BASE)
+      ? `\n\nThe Symbols CLI's active channel is ${active}; this server uses ${API_BASE} (set SYMBOLS_API_URL in this server's env to change it).`
+      : ''
+    const cred = resolveCredential()
+    if (!cred) return `Not connected: this server has no Symbols credential for ${API_BASE}.\n\n${SETUP_STEPS}${note}`
+    if (cred.kind === 'api_key') {
+      return `Using an integration API key from the ${cred.source}. Project tools send it to ${API_BASE}. \`login\` names an account only for a sign-in token.${note}`
     }
-    return `Login failed: ${result.error || result.message || 'Unknown error'}`
+    const result = await apiRequest('GET', '/core/auth/me', { cred })
+    if (result.success) {
+      const data = result.data || {}
+      const user = data.user && typeof data.user === 'object' ? data.user : data
+      const who = user.name || user.username || 'an account with no name'
+      const email = user.email ? ` (${user.email})` : ''
+      return `Connected as ${who}${email}.\nCredential source: ${cred.source}.\nAPI: ${API_BASE}${note}`
+    }
+    return `The Symbols API did not accept the credential from the ${cred.source} (${result.error || 'unknown error'}).\n\n${SETUP_STEPS}${note}`
   }
 
   // list_projects
   if (name === 'list_projects') {
-    const authErr = requireAuth(args.token, args.api_key)
+    const { cred, error: authErr } = projectCredential()
     if (authErr) return authErr
-    const result = await apiRequest('GET', '/core/projects', { token: args.token, apiKey: args.api_key })
+    const result = await apiRequest('GET', '/core/projects', { cred })
     if (result.success) {
       const projects = result.data || []
       if (!projects.length) return 'No projects found. Use `create_project` to create one.'
@@ -1767,11 +1892,11 @@ async function handleTool(name, args) {
 
   // create_project
   if (name === 'create_project') {
-    const authErr = requireAuth(args.token, args.api_key)
+    const { cred, error: authErr } = projectCredential()
     if (authErr) return authErr
     const body = { name: args.name, visibility: args.visibility || 'private', language: 'javascript' }
     if (args.key) body.key = args.key
-    const result = await apiRequest('POST', '/core/projects', { token: args.token, apiKey: args.api_key, body })
+    const result = await apiRequest('POST', '/core/projects', { cred, body })
     if (result.success) {
       const d = result.data || {}
       return `Project created successfully.\nName: ${d.name || args.name}\nKey: \`${d.key || 'unknown'}\`\nID: \`${d._id || 'unknown'}\`\n\nUse this project key/ID with \`save_to_project\` to push your components.`
@@ -1781,7 +1906,7 @@ async function handleTool(name, args) {
 
   // get_project
   if (name === 'get_project') {
-    const authErr = requireAuth(args.token, args.api_key)
+    const { cred, error: authErr } = projectCredential()
     if (authErr) return authErr
     const branch = args.branch || 'main'
     const project = args.project
@@ -1789,7 +1914,7 @@ async function handleTool(name, args) {
     const urlPath = isKey
       ? `/core/projects/key/${project}/data?branch=${branch}&version=latest`
       : `/core/projects/${project}/data?branch=${branch}&version=latest`
-    const result = await apiRequest('GET', urlPath, { token: args.token, apiKey: args.api_key })
+    const result = await apiRequest('GET', urlPath, { cred })
     if (result.success) {
       const data = result.data || {}
       const components = data.components || {}
@@ -1811,7 +1936,7 @@ async function handleTool(name, args) {
 
   // save_to_project
   if (name === 'save_to_project') {
-    const authErr = requireAuth(args.token, args.api_key)
+    const { cred, error: authErr } = projectCredential()
     if (authErr) return authErr
     let changesData
     try { changesData = JSON.parse(args.changes) }
@@ -1819,7 +1944,7 @@ async function handleTool(name, args) {
     if (typeof changesData !== 'object' || changesData === null) {
       return 'Changes must be a JSON object with keys like components, pages, designSystem, state, functions.'
     }
-    const { id: projectId, error: resolveErr } = await resolveProjectId(args.project, args.token, args.api_key)
+    const { id: projectId, error: resolveErr } = await resolveProjectId(args.project, cred)
     if (resolveErr) return resolveErr
     const { changes, granular: granularChanges, orders } = buildChangesAndSchema(changesData)
     if (!changes.length) return 'No valid changes found. Include at least one data section.'
@@ -1829,7 +1954,7 @@ async function handleTool(name, args) {
       message: args.message || 'Updated via Symbols MCP',
       branch, type: 'patch'
     }
-    const result = await apiRequest('POST', `/core/projects/${projectId}/changes`, { token: args.token, apiKey: args.api_key, body })
+    const result = await apiRequest('POST', `/core/projects/${projectId}/changes`, { cred, body })
     if (result.success) {
       const d = result.data || {}
       const version = d.value || d.version || d.id || 'unknown'
@@ -1841,13 +1966,13 @@ async function handleTool(name, args) {
 
   // publish
   if (name === 'publish') {
-    const authErr = requireAuth(args.token, args.api_key)
+    const { cred, error: authErr } = projectCredential()
     if (authErr) return authErr
-    const { id: projectId, error: resolveErr } = await resolveProjectId(args.project, args.token, args.api_key)
+    const { id: projectId, error: resolveErr } = await resolveProjectId(args.project, cred)
     if (resolveErr) return resolveErr
     const body = { branch: args.branch || 'main' }
     if (args.version) body.version = args.version
-    const result = await apiRequest('POST', `/core/projects/${projectId}/publish`, { token: args.token, apiKey: args.api_key, body })
+    const result = await apiRequest('POST', `/core/projects/${projectId}/publish`, { cred, body })
     if (result.success) {
       const d = result.data || {}
       return `Published successfully.\nVersion: ${d.value || d.id || 'unknown'}`
@@ -1857,16 +1982,16 @@ async function handleTool(name, args) {
 
   // push
   if (name === 'push') {
-    const authErr = requireAuth(args.token, args.api_key)
+    const { cred, error: authErr } = projectCredential()
     if (authErr) return authErr
-    const { id: projectId, error: resolveErr } = await resolveProjectId(args.project, args.token, args.api_key)
+    const { id: projectId, error: resolveErr } = await resolveProjectId(args.project, cred)
     if (resolveErr) return resolveErr
     const environment = args.environment || 'production'
     const mode = args.mode || 'published'
     const branch = args.branch || 'main'
     const body = { mode, branch }
     if (args.version) body.version = args.version
-    const result = await apiRequest('POST', `/core/projects/${projectId}/environments/${environment}/publish`, { token: args.token, apiKey: args.api_key, body })
+    const result = await apiRequest('POST', `/core/projects/${projectId}/environments/${environment}/publish`, { cred, body })
     if (result.success) {
       const d = result.data || {}
       const config = d.config || {}
@@ -1903,11 +2028,19 @@ async function handle(req) {
   if (req.method === 'tools/list') return send({ jsonrpc: '2.0', id: req.id, result: { tools: TOOLS } })
   if (req.method === 'tools/call') {
     const { name, arguments: args = {} } = req.params
+    // The one tool-call door (docs/F1B-STDIO-LOGIN.md): a call that still
+    // sends a credential argument is refused before any tool runs, and no
+    // result or error carries a credential value.
+    const sent = credentialArgs(args)
+    if (sent.length) {
+      return send({ jsonrpc: '2.0', id: req.id, result: { content: [{ type: 'text', text: refusalText(sent) }], isError: true } })
+    }
     try {
-      const text = await handleTool(name, args)
+      const text = redact(await handleTool(name, args))
       return send({ jsonrpc: '2.0', id: req.id, result: { content: [{ type: 'text', text }] } })
     } catch (e) {
-      return send({ jsonrpc: '2.0', id: req.id, result: { content: [{ type: 'text', text: e.message }], isError: true } })
+      const text = redact(String((e && e.message) || e), { shapes: true })
+      return send({ jsonrpc: '2.0', id: req.id, result: { content: [{ type: 'text', text }], isError: true } })
     }
   }
   if (req.id !== undefined) {
@@ -1926,10 +2059,10 @@ rl.on('line', line => {
   if (!line.trim()) return
   try {
     const p = handle(JSON.parse(line))
-      .catch(e => process.stderr.write(`Handler error: ${e.message}\n`))
+      .catch(e => process.stderr.write(`Handler error: ${redact(String((e && e.message) || e), { shapes: true })}\n`))
       .finally(() => pending.delete(p))
     pending.add(p)
-  } catch (e) { process.stderr.write(`Parse error: ${e.message}\n`) }
+  } catch (e) { process.stderr.write(`Parse error: ${redact(String((e && e.message) || e), { shapes: true })}\n`) }
 })
 rl.on('close', async () => {
   await Promise.allSettled([...pending])

@@ -22,7 +22,19 @@
     "entry_point": "bin/symbols-mcp.cjs",
     "mcp_config": {
       "command": "node",
-      "args": ["${__dirname}/bin/symbols-mcp.cjs"]
+      "args": ["${__dirname}/bin/symbols-mcp.cjs"],
+      "env": {
+        "SYMBOLS_TOKEN": "${user_config.symbols_token}"
+      }
+    }
+  },
+  "user_config": {
+    "symbols_token": {
+      "type": "string",
+      "title": "Symbols token (optional)",
+      "description": "A Symbols sign-in token for the project tools (list, save, publish, push). The app keeps it in your system keychain and passes it to the server, never through the chat. Leave it empty to use the Symbols CLI sign-in (run `smbls login` in a terminal).",
+      "sensitive": true,
+      "required": false
     }
   },
   "tools": [
@@ -72,7 +84,7 @@
     },
     {
       "name": "login",
-      "description": "Log in to Symbols platform and get an access token."
+      "description": "Show which Symbols account the server uses, or how to connect one. Takes no arguments: the credential is set outside the chat (`smbls login`, or the Symbols token setting)."
     },
     {
       "name": "list_projects",

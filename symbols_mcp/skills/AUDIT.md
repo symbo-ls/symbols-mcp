@@ -158,7 +158,7 @@ The `audit/` directory **must** be in `.gitignore` (or at least `audit/creds.jso
 7. Add `audit/` to `.gitignore` if not present.
 8. **Auth handling — only when needed:** if Phase 3c will hit authenticated routes OR you'll call `save_to_project` / `publish` / `push`:
    - Check `token_present` from step 1 — if true, you're set.
-   - If false: ask the user to log in (via `login` tool, `smbls login` CLI, or `SYMBOLS_TOKEN` env var). Never assume creds.
+   - If false: ask the user to connect an account outside the chat (`smbls login` in a terminal, or `SYMBOLS_TOKEN` in the MCP server's env), then call `login` (no arguments) to confirm the account. Never ask for a password, token or key in the chat; never assume creds.
    - For per-site test creds (login forms on the project's own pages): check `audit/creds.json` first, then ask the user. Persist to `audit/creds.json` only — never anywhere else.
 
 If `audit/` already exists (re-run), do NOT clobber `symbols_audit_results.md`. Findings updates merge by id (preserving `status` from prior runs).

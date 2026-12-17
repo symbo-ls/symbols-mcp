@@ -42,7 +42,7 @@ TEXT_TOOLS = {
     "audit_project": {"phase": "1"},
     "convert_to_json": {"source_code": "export const A = { padding: 'A' }"},
     "detect_environment": {"has_cdn_import": True},
-    "login": {"email": "agent@example.test", "password": "not-a-real-password"},
+    "login": {},
     "list_projects": {},
     "create_project": {"name": "x"},
     "get_project": {"project": "pr_x"},

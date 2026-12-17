@@ -34,8 +34,12 @@ AMBIGUOUS = {
 }
 
 
+# A made-up credential: the tools take none as an argument; the server uses its own.
+CRED = server.credentials.Credential("token", "made-up-test-token-value", "environment", "http://127.0.0.1:9")
+
+
 def _fake_api(monkeypatch, seen):
-    async def fake(method, path, token="", api_key="", body=None):
+    async def fake(method, path, cred=None, body=None):
         seen.append(path)
         if path.startswith("/core/projects/key/fly"):
             return dict(AMBIGUOUS)
@@ -49,7 +53,7 @@ def _fake_api(monkeypatch, seen):
 def test_resolver_names_the_candidates(monkeypatch):
     seen = []
     _fake_api(monkeypatch, seen)
-    project_id, err = asyncio.run(server._resolve_project_id("fly", token="t"))
+    project_id, err = asyncio.run(server._resolve_project_id("fly", CRED))
     assert project_id == ""
     assert "acme/fly, globex/fly" in err
     assert "not found" not in err
@@ -58,7 +62,7 @@ def test_resolver_names_the_candidates(monkeypatch):
 def test_resolver_takes_owner_and_key(monkeypatch):
     seen = []
     _fake_api(monkeypatch, seen)
-    project_id, err = asyncio.run(server._resolve_project_id("acme/fly", token="t"))
+    project_id, err = asyncio.run(server._resolve_project_id("acme/fly", CRED))
     assert err is None
     assert project_id == "64b0000000000000000000c1"
     assert seen == ["/core/projects/key/acme/fly"]
@@ -96,14 +100,16 @@ def test_node_server_names_the_candidates(isolated_home):
         lines = [
             json.dumps({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}),
             json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                        "params": {"name": "get_project", "arguments": {"project": "fly", "token": "t"}}}),
+                        "params": {"name": "get_project", "arguments": {"project": "fly"}}}),
             json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                        "params": {"name": "publish", "arguments": {"project": "fly", "token": "t"}}}),
+                        "params": {"name": "publish", "arguments": {"project": "fly"}}}),
         ]
         # HOME is the test's empty one (conftest.py): with no HOME, Node falls
-        # back to the account's real home folder.
+        # back to the account's real home folder. The credential is a made-up
+        # one in the server's own environment, never a tool argument.
         env = {"PATH": __import__("os").environ.get("PATH", ""),
                "HOME": str(isolated_home),
+               "SYMBOLS_TOKEN": CRED.value,
                "SYMBOLS_API_URL": f"http://127.0.0.1:{httpd.server_address[1]}"}
         proc = subprocess.run(["node", str(NODE_SERVER)], input="\n".join(lines) + "\n",
                               capture_output=True, text=True, timeout=60, env=env)

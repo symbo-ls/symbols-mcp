@@ -6,7 +6,7 @@ MCP server for [Symbols.app](https://symbols.app) — provides documentation sea
 
 Targets the modern **smbls** stack — flat element API, signal-based reactivity, declarative `fetch:` (`@symbo.ls/fetch`), polyglot translations (`@symbo.ls/polyglot`), helmet metadata (`@symbo.ls/helmet`), SPA routing via `el.router(...)`, theme via `@symbo.ls/scratch`, and SSR via `@symbo.ls/brender`.
 
-No API keys required for documentation tools. Project management tools require a Symbols account (login or API key).
+No API keys required for documentation tools. Project management tools use a Symbols account that you connect **outside the chat**: run `smbls login` in a terminal (the Symbols CLI sign-in), or set `SYMBOLS_TOKEN` (or `SYMBOLS_API_KEY` for an integration key) in the server's `env` in your MCP client config. No tool takes a password, token or key, and no tool answer contains one.
 
 ---
 
@@ -60,7 +60,7 @@ Findings drift vs the old regex output is expected and correct — frank-audit d
 
 | Tool | Description |
 |------|-------------|
-| `login` | Log in to Symbols platform — returns a JWT token. |
+| `login` | Shows which Symbols account the server uses, or the setup steps. Takes no arguments. |
 | `list_projects` | List the user's projects (names, keys, IDs) to choose from. |
 | `create_project` | Create a new Symbols project on the platform. |
 | `get_project` | Get a project's current data (components, pages, design system, state). |
@@ -75,7 +75,9 @@ Findings drift vs the old regex output is expected and correct — frank-audit d
 2. generate_component   → JS source code
 3. audit_component      → inline check (saves a roundtrip if violations exist)
 4. convert_to_json      → platform JSON
-5. login                → only if token_present was false in step 1
+5. login                → only if token_present was false in step 1: the user
+                           connects outside the chat (`smbls login`), then
+                           `login` names the account
 6. create_project       → (if new project needed)
    list_projects        → (or pick existing)
 7. save_to_project      → push JSON to platform (creates version)

@@ -16,7 +16,9 @@ from importlib.metadata import version as _pkg_version, PackageNotFoundError
 
 import httpx
 from mcp.server.fastmcp import FastMCP, Context
+from mcp.server.fastmcp.exceptions import ToolError
 
+from . import credentials
 from .docs_search import DocsIndex
 
 # ---------------------------------------------------------------------------
@@ -50,6 +52,7 @@ def _run_frank_audit(*args, stdin_data=None, timeout=120):
             text=True,
             timeout=timeout,
             check=False,
+            env=credentials.child_env(),  # no credential reaches a child
         )
     except FileNotFoundError:
         return {
@@ -134,10 +137,76 @@ class _BlankLineNoiseFilter(logging.Filter):
 
 logging.getLogger("mcp.server.lowlevel.server").addFilter(_BlankLineNoiseFilter())
 
+# Every log record, from any logger (this server, httpx, the MCP SDK), loses
+# each credential value the server can see, and any bearer / API-key / JWT
+# shape, as it is made — before any handler or filter sees it.
+_base_record_factory = logging.getLogRecordFactory()
+
+
+def _credential_free_record(*args, **kwargs):
+    record = _base_record_factory(*args, **kwargs)
+    try:
+        message = record.getMessage()
+    except Exception:  # pylint: disable=broad-except — a bad format string stays logging's problem
+        return record
+    secrets = credentials.known_secrets()
+    clean = credentials.redact(message, secrets, shapes=True)
+    if clean != message:
+        record.msg, record.args = clean, None
+    if record.exc_info and record.exc_info[1] is not None:
+        text = logging.Formatter().formatException(record.exc_info)
+        record.exc_text = credentials.redact(text, secrets, shapes=True)
+    if record.stack_info:
+        record.stack_info = credentials.redact(record.stack_info, secrets, shapes=True)
+    return record
+
+
+logging.setLogRecordFactory(_credential_free_record)
+
+
+def _credential_free_result(result):
+    """A tool result with each credential value the server can see redacted."""
+    secrets = credentials.known_secrets()
+    if not secrets:
+        return result
+
+    def block(b):
+        text = getattr(b, "text", None)
+        if isinstance(text, str):
+            clean = credentials.redact(text, secrets)
+            if clean != text:
+                return b.model_copy(update={"text": clean})
+        return b
+
+    if isinstance(result, tuple) and len(result) == 2:
+        content, structured = result
+        return [block(b) for b in content], credentials.redact_value(structured, secrets)
+    if isinstance(result, dict):
+        return credentials.redact_value(result, secrets)
+    return [block(b) for b in result]
+
+
+class _SymbolsMCP(FastMCP):
+    """FastMCP with the credential contract at its one tool-call door
+    (docs/F1B-STDIO-LOGIN.md): a call that still sends a credential argument
+    is refused before any tool runs, and no result or error carries a
+    credential value."""
+
+    async def call_tool(self, name, arguments):
+        sent = credentials.credential_args(arguments)
+        if sent:
+            raise ToolError(credentials.refusal_text(sent))
+        try:
+            result = await super().call_tool(name, arguments)
+        except Exception as e:  # pylint: disable=broad-except
+            raise ToolError(credentials.redact(str(e), shapes=True)) from None
+        return _credential_free_result(result)
+
+
 # ---------------------------------------------------------------------------
 # MCP Server
 # ---------------------------------------------------------------------------
-mcp = FastMCP(
+mcp = _SymbolsMCP(
     "Symbols",
     instructions=(
         # ── MUST-CALL SEQUENCE for any Symbols.app / DOMQL work ──────────────────
@@ -864,7 +933,7 @@ def _structural_checks(code: str) -> list[dict] | None:
     try:
         proc = subprocess.run(
             [node, str(STRUCTURAL_CHECKS)], input=code, capture_output=True,
-            text=True, timeout=20,
+            text=True, timeout=20, env=credentials.child_env(),
         )
         found = json.loads(proc.stdout or "[]")
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -2832,7 +2901,9 @@ def get_project_context(cwd: str = "") -> str:
     - **env_type** — `local | cdn | json_runtime | remote_server | unknown`
     - **env_evidence** — the filesystem signals that produced the classification
     - **env_guidance** — one-line guidance for that env type
-    - **token_present** — whether `SYMBOLS_TOKEN` env var or `~/.smblsrc` token exists
+    - **token_present** — whether this server has a Symbols credential (`SYMBOLS_TOKEN` /
+      `SYMBOLS_API_KEY` in its env, or the Symbols CLI sign-in for its API base); a boolean,
+      never the value
     - **api_base** — the Symbols API base URL (defaults to https://api.symbols.app)
     - **next_step** — what the agent should do next (ask user / log in / proceed)
 
@@ -2840,7 +2911,9 @@ def get_project_context(cwd: str = "") -> str:
     `detect_environment` tool (which required the caller to pre-compute file flags).
 
     Use this BEFORE calling any auth-required tool (save_to_project, publish, push,
-    get_project) — combine with `token_present` to know whether to prompt for `login`.
+    get_project) — combine with `token_present` to know whether the user must connect an
+    account first (outside the chat: `smbls login` in a terminal, or SYMBOLS_TOKEN in this
+    server's env; `login` then names the account).
 
     Never hardcode owner/key/credentials. If `next_step` says "ask the user", ASK.
 
@@ -2866,7 +2939,8 @@ def get_project_context(cwd: str = "") -> str:
                 "No symbols.json found in or above this directory. Either: "
                 "(a) the user is not inside a Symbols project — ask them to navigate to one or run `smbls init`; "
                 "(b) the user wants to scaffold a new project — run `smbls init` or call `create_project`; "
-                "(c) for auth-required tools, ask the user for the project owner+key, then call `list_projects` after `login`."
+                "(c) for auth-required tools, ask the user for the project owner+key, then call `list_projects` "
+                "(the user connects an account outside this chat first: `smbls login` in a terminal; `login` checks it)."
             ),
         }, indent=2)
 
@@ -2882,14 +2956,9 @@ def get_project_context(cwd: str = "") -> str:
 
     owner = data.get("owner")
     key = data.get("key")
-    token_present = bool(os.getenv("SYMBOLS_TOKEN"))
-    smblsrc = Path.home() / ".smblsrc"
-    if not token_present and smblsrc.is_file():
-        try:
-            rc = json.loads(smblsrc.read_text(encoding="utf-8"))
-            token_present = bool(rc.get("token"))
-        except Exception:
-            pass
+    # The credential the project tools would use (env, else the CLI sign-in for
+    # this server's API base). A boolean only — never the value.
+    token_present = credentials.resolve(API_BASE) is not None
 
     project_root = found.parent
     raw_dir = data.get("dir", "./symbols")
@@ -2926,15 +2995,17 @@ def get_project_context(cwd: str = "") -> str:
         )
     elif not token_present:
         result["next_step"] = (
-            "Project context found, but no auth token is cached. For any tool that "
-            "requires authentication (save_to_project, publish, push, get_project), "
-            "ask the user to log in: call `login(email, password)` or set SYMBOLS_TOKEN. "
-            "Never hardcode or assume credentials."
+            "Project context found, but this server has no Symbols credential. For any tool "
+            "that requires authentication (save_to_project, publish, push, get_project), ask "
+            "the user to connect outside this chat: run `smbls login` in a terminal, or set "
+            "SYMBOLS_TOKEN in this MCP server's env. Then call `login` to check the account. "
+            "Never ask for a password, token or key in the chat; never hardcode or assume credentials."
         )
     else:
         result["next_step"] = (
-            "Project context resolved AND token is available. You can call auth-required "
-            "tools directly — pass owner/key from this context."
+            "Project context resolved AND this server has a Symbols credential. You can call "
+            "auth-required tools directly — pass owner/key from this context (no credential "
+            "argument: the server uses its own)."
         )
     result["next_step"] += (
         " Before writing ANY DOMQL code: call `get_project_rules()` (no arguments — part 1 of the "
@@ -2952,36 +3023,38 @@ def get_project_context(cwd: str = "") -> str:
 
 API_BASE = os.getenv("SYMBOLS_API_URL", "https://api.symbols.app")
 
-_AUTH_HELP = """To authenticate, provide one of:
-- **token**: JWT from `smbls login` (stored in ~/.smblsrc) or env var SYMBOLS_TOKEN
-- **api_key**: API key (sk_live_...) from your project's integration settings
-
-To get a token:
-1. Run `smbls login` in your terminal, or
-2. Use the `login` tool with your email and password
+_AUTH_HELP = credentials.SETUP_STEPS + """
 
 Your project can be identified by either:
 - **project_id**: MongoDB ObjectId (from project settings or symbols.json)
 - **project_key**: Project key (pr_xxxx, found in symbols.json or project URL)"""
 
 
-def _auth_header(token: str = "", api_key: str = "") -> dict:
-    """Build Authorization header from token or API key."""
-    if api_key:
-        return {"Authorization": f"ApiKey {api_key}", "Content-Type": "application/json"}
-    if token:
-        return {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-    return {}
+def _project_credential() -> tuple[credentials.Credential | None, str | None]:
+    """(credential, None), or (None, the answer to give) when there is none.
+
+    The project tools take no credential argument: the server uses its own
+    (docs/F1B-STDIO-LOGIN.md), and none at all on a network transport."""
+    if not credentials.on_stdio():
+        return None, credentials.NETWORK_TRANSPORT_TEXT
+    cred = credentials.resolve(API_BASE)
+    if cred is None:
+        return None, f"Authentication required.\n\n{_AUTH_HELP}"
+    return cred, None
 
 
-async def _api_request(method: str, path: str, token: str = "", api_key: str = "", body: dict | None = None) -> dict:
-    """Make an authenticated request to the Symbols API.
+async def _api_request(method: str, path: str, cred: credentials.Credential | None = None,
+                       body: dict | None = None) -> dict:
+    """Make an authenticated request to the Symbols API with the server's credential.
 
-    All SDK endpoints use /core prefix (e.g. /core/projects, /core/auth/login).
+    All SDK endpoints use /core prefix (e.g. /core/projects, /core/auth/me).
+    A failure answers with the API's own `error` / `message` only, each with
+    any credential removed; a non-JSON answer becomes `HTTP <status>`, its
+    body never passed on.
     """
-    headers = _auth_header(token, api_key)
-    if not headers:
+    if cred is None:
         return {"success": False, "error": "No credentials provided", "message": _AUTH_HELP}
+    headers = {**cred.header(), "Content-Type": "application/json"}
     async with httpx.AsyncClient(timeout=30) as client:
         url = f"{API_BASE}{path}"
         if method == "POST":
@@ -2995,9 +3068,15 @@ async def _api_request(method: str, path: str, token: str = "", api_key: str = "
         else:
             raise ValueError(f"Unsupported method: {method}")
     try:
-        return resp.json()
-    except Exception:
-        return {"success": False, "error": f"HTTP {resp.status_code}", "message": resp.text}
+        data = resp.json()
+    except Exception:  # pylint: disable=broad-except
+        return {"success": False, "error": f"HTTP {resp.status_code}"}
+    if isinstance(data, dict) and not data.get("success"):
+        secrets = credentials.known_secrets() | {cred.value}
+        for field in ("error", "message"):
+            if isinstance(data.get(field), str):
+                data[field] = credentials.redact(data[field], secrets, shapes=True)
+    return data
 
 
 def _looks_like_project_key(project: str) -> bool:
@@ -3075,7 +3154,7 @@ def _ambiguous_key_message(project: str, result: dict) -> str | None:
     return f"Project key '{project}' names more than one project. Pass it as 'owner/key'."
 
 
-async def _resolve_project_id(project: str, token: str = "", api_key: str = "") -> tuple[str, str | None]:
+async def _resolve_project_id(project: str, cred: credentials.Credential | None) -> tuple[str, str | None]:
     """Resolve a project key (pr_xxxx) or ID to (project_id, error).
 
     Returns (project_id, None) on success or ("", error_message) on failure.
@@ -3085,7 +3164,7 @@ async def _resolve_project_id(project: str, token: str = "", api_key: str = "") 
     # If it looks like a key (starts with pr_ or contains non-hex chars), resolve via API
     is_key = _looks_like_project_key(project)
     if is_key:
-        result = await _api_request("GET", f"/core/projects/key/{project}", token=token, api_key=api_key)
+        result = await _api_request("GET", f"/core/projects/key/{project}", cred)
         if result.get("success"):
             data = result.get("data", {})
             return data.get("_id", ""), None
@@ -3101,65 +3180,61 @@ async def _resolve_project_id(project: str, token: str = "", api_key: str = "") 
 # ---------------------------------------------------------------------------
 
 
+def _channel_note() -> str:
+    """A line when the Symbols CLI's active channel is another API than this server's."""
+    active = credentials.cli_active_base()
+    if active and credentials.normalize_base(active) != credentials.normalize_base(API_BASE):
+        return (f"\n\nThe Symbols CLI's active channel is {active}; this server uses {API_BASE} "
+                "(set SYMBOLS_API_URL in this server's env to change it).")
+    return ""
+
+
 @mcp.tool(structured_output=False)
-async def login(
-    email: str,
-    password: str,
-) -> str:
-    """Log in to the Symbols platform and get an access token.
+async def login() -> str:
+    """Show which Symbols account this server uses, or how to connect one.
 
-    Use this when the user needs to authenticate before any project operation.
-    Returns a JWT token that can be used with all project tools.
-
-    Args:
-        email: Symbols account email address.
-        password: Symbols account password.
+    Takes no arguments and never asks for a password, token or key. The server
+    reads its credential outside the chat: from its own environment
+    (SYMBOLS_TOKEN, or SYMBOLS_API_KEY for an integration key) or from the
+    Symbols CLI sign-in (`smbls login` in a terminal). With a sign-in it names
+    the account; without one it gives the setup steps. Call it again after the
+    user has connected.
     """
-    async with httpx.AsyncClient(timeout=30) as client:
-        resp = await client.post(
-            f"{API_BASE}/core/auth/login",
-            headers={"Content-Type": "application/json"},
-            json={"email": email, "password": password},
-        )
-    try:
-        result = resp.json()
-    except Exception:
-        return f"Login failed: HTTP {resp.status_code}"
-
+    if not credentials.on_stdio():
+        return credentials.NETWORK_TRANSPORT_TEXT
+    note = _channel_note()
+    cred = credentials.resolve(API_BASE)
+    if cred is None:
+        return (f"Not connected: this server has no Symbols credential for {API_BASE}.\n\n"
+                f"{credentials.SETUP_STEPS}{note}")
+    if cred.kind == "api_key":
+        return (f"Using an integration API key from the {cred.source}. Project tools send it "
+                f"to {API_BASE}. `login` names an account only for a sign-in token.{note}")
+    result = await _api_request("GET", "/core/auth/me", cred)
     if result.get("success"):
-        data = result.get("data", {})
-        tokens = data.get("tokens", {})
-        user = data.get("user", {})
-        token = tokens.get("accessToken", "")
-        return (
-            f"Logged in as {user.get('name', user.get('email', 'unknown'))}.\n"
-            f"Token: {token}\n"
-            f"Expires: {tokens.get('accessTokenExp', {}).get('expiresAt', 'unknown')}\n\n"
-            f"Use this token with project, save, publish and push tools."
-        )
-    else:
-        error = result.get("error", result.get("message", "Unknown error"))
-        return f"Login failed: {error}"
+        data = result.get("data") or {}
+        user = data.get("user") if isinstance(data.get("user"), dict) else data
+        who = user.get("name") or user.get("username") or "an account with no name"
+        email = f" ({user['email']})" if user.get("email") else ""
+        return (f"Connected as {who}{email}.\nCredential source: {cred.source}.\n"
+                f"API: {API_BASE}{note}")
+    return (f"The Symbols API did not accept the credential from the {cred.source} "
+            f"({result.get('error', 'unknown error')}).\n\n{credentials.SETUP_STEPS}{note}")
 
 
 @mcp.tool(structured_output=False)
-async def list_projects(
-    token: str = "",
-    api_key: str = "",
-) -> str:
+async def list_projects() -> str:
     """List the user's Symbols projects.
 
     Returns project names, keys, and IDs so the user can choose which project
-    to save to or publish. Requires authentication.
-
-    Args:
-        token: JWT access token from login.
-        api_key: API key (sk_live_...) from project integration settings.
+    to save to or publish. Uses this server's Symbols credential (see `login`);
+    takes no credential argument.
     """
-    if not token and not api_key:
-        return f"Authentication required.\n\n{_AUTH_HELP}"
+    cred, answer = _project_credential()
+    if answer:
+        return answer
 
-    result = await _api_request("GET", "/core/projects", token=token, api_key=api_key)
+    result = await _api_request("GET", "/core/projects", cred)
 
     if result.get("success"):
         projects = result.get("data", [])
@@ -3182,8 +3257,6 @@ async def list_projects(
 async def create_project(
     name: str,
     key: str = "",
-    token: str = "",
-    api_key: str = "",
     visibility: str = "private",
     language: str = "javascript",
 ) -> str:
@@ -3191,23 +3264,23 @@ async def create_project(
 
     Use this when the user wants to save generated components to a new project.
     Returns the project ID and key for use with save_to_project and publish.
+    Uses this server's Symbols credential (see `login`); takes no credential argument.
 
     Args:
         name: Project display name.
         key: Project key (pr_xxxx format). Auto-generated from name if empty.
-        token: JWT access token from login.
-        api_key: API key (sk_live_...) from project integration settings.
         visibility: Project visibility — "private", "public", or "password-protected".
         language: Project language (default: "javascript").
     """
-    if not token and not api_key:
-        return f"Authentication required.\n\n{_AUTH_HELP}"
+    cred, answer = _project_credential()
+    if answer:
+        return answer
 
     body: dict = {"name": name, "visibility": visibility, "language": language}
     if key:
         body["key"] = key
 
-    result = await _api_request("POST", "/core/projects", token=token, api_key=api_key, body=body)
+    result = await _api_request("POST", "/core/projects", cred, body)
 
     if result.get("success"):
         data = result.get("data", {})
@@ -3227,22 +3300,20 @@ async def create_project(
 @mcp.tool(structured_output=False)
 async def get_project(
     project: str,
-    token: str = "",
-    api_key: str = "",
     branch: str = "main",
 ) -> str:
     """Get a Symbols project's current data (components, pages, designSystem, state).
 
     Use this to inspect what's already in a project before saving changes.
+    Uses this server's Symbols credential (see `login`); takes no credential argument.
 
     Args:
         project: Project key (pr_xxxx) or project ID.
-        token: JWT access token from login.
-        api_key: API key (sk_live_...) from project integration settings.
         branch: Branch to read from (default: "main").
     """
-    if not token and not api_key:
-        return f"Authentication required.\n\n{_AUTH_HELP}"
+    cred, answer = _project_credential()
+    if answer:
+        return answer
 
     is_key = project.startswith("pr_") or not all(c in "0123456789abcdef" for c in project)
     if is_key:
@@ -3250,7 +3321,7 @@ async def get_project(
     else:
         path = f"/core/projects/{project}/data?branch={branch}&version=latest"
 
-    result = await _api_request("GET", path, token=token, api_key=api_key)
+    result = await _api_request("GET", path, cred)
 
     if result.get("success"):
         data = result.get("data", {})
@@ -3281,8 +3352,6 @@ async def get_project(
 async def save_to_project(
     project: str,
     changes: str,
-    token: str = "",
-    api_key: str = "",
     message: str = "",
     branch: str = "main",
     force_shared_library: bool = False,
@@ -3319,12 +3388,11 @@ async def save_to_project(
     ```
 
     Only include the sections you want to update — omitted sections are left unchanged.
+    Uses this server's Symbols credential (see `login`); takes no credential argument.
 
     Args:
         project: Project key (pr_xxxx) or project ID.
         changes: JSON string with project data to save (components, pages, designSystem, state, functions).
-        token: JWT access token from login.
-        api_key: API key (sk_live_...) from project integration settings.
         message: Version commit message describing the changes.
         branch: Branch to save to (default: "main").
         force_shared_library: Explicitly allow writing to a project flagged
@@ -3333,8 +3401,9 @@ async def save_to_project(
             (403 shared_library_lock_required) — shared libraries feed every
             consumer project, so an accidental write is an incident.
     """
-    if not token and not api_key:
-        return f"Authentication required.\n\n{_AUTH_HELP}"
+    cred, answer = _project_credential()
+    if answer:
+        return answer
 
     # Parse the changes JSON
     try:
@@ -3346,7 +3415,7 @@ async def save_to_project(
         return "Changes must be a JSON object with keys like components, pages, designSystem, state, functions."
 
     # Resolve project ID
-    project_id, err = await _resolve_project_id(project, token=token, api_key=api_key)
+    project_id, err = await _resolve_project_id(project, cred)
     if err:
         return err
 
@@ -3372,10 +3441,7 @@ async def save_to_project(
     if force_shared_library:
         body["forceSharedLibrary"] = True
 
-    result = await _api_request(
-        "POST", f"/core/projects/{project_id}/changes",
-        token=token, api_key=api_key, body=body,
-    )
+    result = await _api_request("POST", f"/core/projects/{project_id}/changes", cred, body)
 
     if result.get("success"):
         data = result.get("data", {})
@@ -3397,8 +3463,6 @@ async def save_to_project(
 @mcp.tool(structured_output=False)
 async def publish(
     project: str,
-    token: str = "",
-    api_key: str = "",
     version: str = "",
     branch: str = "main",
 ) -> str:
@@ -3407,19 +3471,18 @@ async def publish(
     Makes the specified version (or latest) the published/live version.
     Call save_to_project first to save your changes, then publish to make them live.
 
-    Requires authentication — provide either token or api_key.
+    Uses this server's Symbols credential (see `login`); takes no credential argument.
 
     Args:
         project: Project ID (MongoDB ObjectId) or project key (pr_xxxx).
-        token: JWT access token from login or ~/.smblsrc.
-        api_key: API key (sk_live_...) from project integration settings. Alternative to token.
         version: Version string or version ID to publish. Leave empty for latest.
         branch: Branch to publish from (default: "main").
     """
-    if not token and not api_key:
-        return f"Authentication required.\n\n{_AUTH_HELP}"
+    cred, answer = _project_credential()
+    if answer:
+        return answer
 
-    project_id, err = await _resolve_project_id(project, token=token, api_key=api_key)
+    project_id, err = await _resolve_project_id(project, cred)
     if err:
         return err
 
@@ -3427,10 +3490,7 @@ async def publish(
     if version:
         body["version"] = version
 
-    result = await _api_request(
-        "POST", f"/core/projects/{project_id}/publish",
-        token=token, api_key=api_key, body=body,
-    )
+    result = await _api_request("POST", f"/core/projects/{project_id}/publish", cred, body)
 
     if result.get("success"):
         data = result.get("data", {})
@@ -3444,8 +3504,6 @@ async def publish(
 @mcp.tool(structured_output=False)
 async def push(
     project: str,
-    token: str = "",
-    api_key: str = "",
     environment: str = "production",
     mode: str = "published",
     version: str = "",
@@ -3456,21 +3514,20 @@ async def push(
     Deploys the project to a target environment (production, staging, dev).
     Call publish first to set the live version, then push to deploy.
 
-    Requires authentication — provide either token or api_key.
+    Uses this server's Symbols credential (see `login`); takes no credential argument.
 
     Args:
         project: Project ID (MongoDB ObjectId) or project key (pr_xxxx).
-        token: JWT access token from login or ~/.smblsrc.
-        api_key: API key (sk_live_...) from project integration settings. Alternative to token.
         environment: Target environment key (e.g. "production", "staging", "dev").
         mode: Deploy mode — "latest" (newest from branch), "published" (current published version), "version" (specific version), or "branch" (track a branch).
         version: Required when mode is "version" — the version string or ID to deploy.
         branch: Branch to deploy from when mode is "latest" or "branch" (default: "main").
     """
-    if not token and not api_key:
-        return f"Authentication required.\n\n{_AUTH_HELP}"
+    cred, answer = _project_credential()
+    if answer:
+        return answer
 
-    project_id, err = await _resolve_project_id(project, token=token, api_key=api_key)
+    project_id, err = await _resolve_project_id(project, cred)
     if err:
         return err
 
@@ -3479,8 +3536,7 @@ async def push(
         body["version"] = version
 
     result = await _api_request(
-        "POST", f"/core/projects/{project_id}/environments/{environment}/publish",
-        token=token, api_key=api_key, body=body,
+        "POST", f"/core/projects/{project_id}/environments/{environment}/publish", cred, body,
     )
 
     if result.get("success"):
@@ -3991,6 +4047,8 @@ def main():
     transport = os.getenv("MCP_TRANSPORT", "stdio")
     host = os.getenv("MCP_HOST", "0.0.0.0")
     port = int(os.getenv("MCP_PORT", "8080"))
+    # The Symbols credential is used on stdio only (docs/F1B-STDIO-LOGIN.md, C8).
+    credentials.set_transport(transport)
 
     try:
         if transport == "sse":

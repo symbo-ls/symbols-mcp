@@ -76,7 +76,7 @@ An API key comes only from env `SYMBOLS_API_KEY` (name to confirm, Q1). There is
 
 **C7. Read only.** No tool writes, refreshes or deletes the CLI config or any token. An expired token gives the setup steps.
 
-**C8. stdio only.** The server uses a credential only on the stdio transport. On SSE, `login` and the six project tools answer that project tools need the stdio server, and the server reads no credential.
+**C8. stdio only.** The server uses a credential only on the stdio transport. On SSE, `login` and the six project tools answer that project tools need the stdio server, and no credential is sent anywhere. (The output filter still knows the values, so it can remove them.)
 
 **C9. Child processes get no credential.** The frank-audit CLI, the structural checks and the Node subcommand dispatch run with `SYMBOLS_TOKEN`, `SMBLS_TOKEN`, `SYMBOLS_API_KEY`, `SYMBOLS_REFRESH_TOKEN` and the CLI session-key names removed from their environment.
 
@@ -144,9 +144,16 @@ Each test file runs as its own process. T1 to T9 run against both servers.
 - Both servers pass the same tests.
 - Release goes through the project's release pipeline: PyPI, npm, the desktop bundle and the registry entry together. No hand publish and no hand version change.
 
-## 7. Open questions
+## 7. Decisions
 
-- **Q1.** API key env name: `SYMBOLS_API_KEY`? Or drop API-key support from these tools?
-- **Q2.** Desktop bundle: add a sensitive `user_config` field in `manifest.json` that the client keeps outside the chat and passes to the server as `SYMBOLS_TOKEN`?
-- **Q3.** `publish` / `push` to production: require an explicit argument (as the CLI requires `--yes`), or rely on the client's approval of each call?
-- **Q4.** C2 refuses a call that still passes a credential. The other option is to ignore the argument and use the server's own credential. This note picks refuse, because a silent switch could act as a different account from the one the caller meant.
+- **Q1.** API keys: yes, `SYMBOLS_API_KEY`, from the server env only (CI use), filtered like the token.
+- **Q2.** Desktop bundle: yes. `manifest.json` has a `sensitive` `user_config` field, `symbols_token`, passed to the server as `SYMBOLS_TOKEN`. The host keeps it in the system keychain. An unset setting (empty, or a host that leaves the `${user_config.…}` placeholder) counts as no token.
+- **Q3.** An explicit argument for `publish` / `push` to production is not part of this change. It is a follow-up product item.
+- **Q4.** Refuse. A call that still passes a credential gets the refusal text with the setup steps, and the value is never echoed. A silent switch to the server's own credential could act as a different account from the one the caller meant.
+
+## 8. Implementation notes
+
+- Python: `symbols_mcp/credentials.py` holds the resolver, the filter and the texts. The tool-call door is a `FastMCP` subclass whose `call_tool` refuses credential arguments before argument validation (FastMCP drops unknown arguments without a sign) and filters each result and error. A log-record factory filters every log record as it is made.
+- Node: the same functions near the top of `bin/symbols-mcp.cjs`; the door is the `tools/call` branch of `handle`, and both stderr lines are filtered.
+- Tests: `tests/conftest.py` isolates every test (empty temp HOME, no credential variables, API base on a closed local port, the package under test must be this checkout's). `tests/f1b_harness.py` holds the canary, the local API stand-in and the stdio runner. T12 covers the Python child processes; the Node server starts a child only for its CLI subcommands, which do not run the server, and that path gets the same filtered environment.
+- The tracked desktop bundle `symbols-mcp.mcpb` is a build output: the release rebuilds it from `manifest.json`.
