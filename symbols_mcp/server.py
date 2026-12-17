@@ -12,6 +12,7 @@ import subprocess
 import shutil
 from collections.abc import Callable
 from pathlib import Path
+from urllib.parse import quote, urlencode
 from importlib.metadata import version as _pkg_version, PackageNotFoundError
 
 import httpx
@@ -3085,6 +3086,33 @@ Your project can be identified by either:
 - **project_key**: Project key (pr_xxxx, found in symbols.json or project URL)"""
 
 
+# Every tool argument that goes into an API URL path is ONE path part:
+# letters, digits, '-', '_' and '.', never '..'. It is checked, then encoded,
+# so no value can add a segment, a query or a fragment to the route.
+_PATH_PART = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
+class _BadPathPart(ValueError):
+    """A tool argument that cannot be an API path part; `str(e)` is the answer."""
+
+
+def _path_part(value, what: str) -> str:
+    if not isinstance(value, str) or not _PATH_PART.match(value) or value == "." or ".." in value:
+        raise _BadPathPart(
+            f"Invalid {what}: use letters, digits, '-', '_' and '.' only "
+            "(no '..', '/', '?', '#' or '%')."
+        )
+    return quote(value, safe="")
+
+
+def _project_path(project) -> str:
+    """A project `key`, `owner/key` or id as encoded path parts."""
+    parts = project.split("/") if isinstance(project, str) else [project]
+    if len(parts) > 2:
+        raise _BadPathPart("Invalid project: use `key`, `owner/key` or a project id.")
+    return "/".join(_path_part(part, "project") for part in parts)
+
+
 def _project_credential() -> tuple[credentials.Credential | None, str | None]:
     """(credential, None), or (None, the answer to give) when there is none.
 
@@ -3216,10 +3244,14 @@ async def _resolve_project_id(project: str, cred: credentials.Credential | None)
     """
     if not project:
         return "", "Project identifier is required."
+    try:
+        project_path = _project_path(project)
+    except _BadPathPart as bad:
+        return "", str(bad)
     # If it looks like a key (starts with pr_ or contains non-hex chars), resolve via API
     is_key = _looks_like_project_key(project)
     if is_key:
-        result = await _api_request("GET", f"/core/projects/key/{project}", cred)
+        result = await _api_request("GET", f"/core/projects/key/{project_path}", cred)
         if result.get("success"):
             data = result.get("data", {})
             return data.get("_id", ""), None
@@ -3370,11 +3402,16 @@ async def get_project(
     if answer:
         return answer
 
+    try:
+        project_path = _project_path(project)
+    except _BadPathPart as bad:
+        return str(bad)
+    query = urlencode({"branch": branch, "version": "latest"}, quote_via=quote)
     is_key = project.startswith("pr_") or not all(c in "0123456789abcdef" for c in project)
     if is_key:
-        path = f"/core/projects/key/{project}/data?branch={branch}&version=latest"
+        path = f"/core/projects/key/{project_path}/data?{query}"
     else:
-        path = f"/core/projects/{project}/data?branch={branch}&version=latest"
+        path = f"/core/projects/{project_path}/data?{query}"
 
     result = await _api_request("GET", path, cred)
 
@@ -3496,7 +3533,11 @@ async def save_to_project(
     if force_shared_library:
         body["forceSharedLibrary"] = True
 
-    result = await _api_request("POST", f"/core/projects/{project_id}/changes", cred, body)
+    try:
+        id_part = _path_part(project_id, "project id")
+    except _BadPathPart as bad:
+        return str(bad)
+    result = await _api_request("POST", f"/core/projects/{id_part}/changes", cred, body)
 
     if result.get("success"):
         data = result.get("data", {})
@@ -3545,7 +3586,11 @@ async def publish(
     if version:
         body["version"] = version
 
-    result = await _api_request("POST", f"/core/projects/{project_id}/publish", cred, body)
+    try:
+        id_part = _path_part(project_id, "project id")
+    except _BadPathPart as bad:
+        return str(bad)
+    result = await _api_request("POST", f"/core/projects/{id_part}/publish", cred, body)
 
     if result.get("success"):
         data = result.get("data", {})
@@ -3581,6 +3626,10 @@ async def push(
     cred, answer = _project_credential()
     if answer:
         return answer
+    try:
+        env_part = _path_part(environment, "environment")
+    except _BadPathPart as bad:
+        return str(bad)
 
     project_id, err = await _resolve_project_id(project, cred)
     if err:
@@ -3590,8 +3639,12 @@ async def push(
     if version:
         body["version"] = version
 
+    try:
+        id_part = _path_part(project_id, "project id")
+    except _BadPathPart as bad:
+        return str(bad)
     result = await _api_request(
-        "POST", f"/core/projects/{project_id}/environments/{environment}/publish", cred, body,
+        "POST", f"/core/projects/{id_part}/environments/{env_part}/publish", cred, body,
     )
 
     if result.get("success"):

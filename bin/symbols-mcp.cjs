@@ -1146,11 +1146,32 @@ function ambiguousKeyMessage(project, result) {
     : `Project key '${project}' names more than one project. Pass it as 'owner/key'.`
 }
 
+// Every tool argument that goes into an API URL path is ONE path part:
+// letters, digits, '-', '_' and '.', never '..'. It is checked, then encoded,
+// so no value can add a segment, a query or a fragment to the route.
+const PATH_PART = /^[A-Za-z0-9_.-]+$/
+
+class BadPathPart extends Error {}
+
+function pathPart (value, what) {
+  if (typeof value !== 'string' || !PATH_PART.test(value) || value === '.' || value.includes('..')) {
+    throw new BadPathPart(`Invalid ${what}: use letters, digits, '-', '_' and '.' only (no '..', '/', '?', '#' or '%').`)
+  }
+  return encodeURIComponent(value)
+}
+
+// A project `key`, `owner/key` or id as encoded path parts.
+function projectPath (project) {
+  const parts = typeof project === 'string' ? project.split('/') : [project]
+  if (parts.length > 2) throw new BadPathPart('Invalid project: use `key`, `owner/key` or a project id.')
+  return parts.map(part => pathPart(part, 'project')).join('/')
+}
+
 async function resolveProjectId(project, cred) {
   if (!project) return { id: '', error: 'Project identifier is required.' }
   const isKey = project.startsWith('pr_') || !/^[0-9a-f]+$/.test(project)
   if (isKey) {
-    const result = await apiRequest('GET', `/core/projects/key/${project}`, { cred })
+    const result = await apiRequest('GET', `/core/projects/key/${projectPath(project)}`, { cred })
     if (result.success) return { id: result.data?._id || '', error: null }
     const ambiguous = ambiguousKeyMessage(project, result)
     if (ambiguous) return { id: '', error: ambiguous }
@@ -1910,10 +1931,12 @@ async function handleTool(name, args) {
     if (authErr) return authErr
     const branch = args.branch || 'main'
     const project = args.project
+    const projectPart = projectPath(project)
+    const query = new URLSearchParams({ branch, version: 'latest' }).toString()
     const isKey = project.startsWith('pr_') || !/^[0-9a-f]+$/.test(project)
     const urlPath = isKey
-      ? `/core/projects/key/${project}/data?branch=${branch}&version=latest`
-      : `/core/projects/${project}/data?branch=${branch}&version=latest`
+      ? `/core/projects/key/${projectPart}/data?${query}`
+      : `/core/projects/${projectPart}/data?${query}`
     const result = await apiRequest('GET', urlPath, { cred })
     if (result.success) {
       const data = result.data || {}
@@ -1954,7 +1977,7 @@ async function handleTool(name, args) {
       message: args.message || 'Updated via Symbols MCP',
       branch, type: 'patch'
     }
-    const result = await apiRequest('POST', `/core/projects/${projectId}/changes`, { cred, body })
+    const result = await apiRequest('POST', `/core/projects/${pathPart(projectId, 'project id')}/changes`, { cred, body })
     if (result.success) {
       const d = result.data || {}
       const version = d.value || d.version || d.id || 'unknown'
@@ -1972,7 +1995,7 @@ async function handleTool(name, args) {
     if (resolveErr) return resolveErr
     const body = { branch: args.branch || 'main' }
     if (args.version) body.version = args.version
-    const result = await apiRequest('POST', `/core/projects/${projectId}/publish`, { cred, body })
+    const result = await apiRequest('POST', `/core/projects/${pathPart(projectId, 'project id')}/publish`, { cred, body })
     if (result.success) {
       const d = result.data || {}
       return `Published successfully.\nVersion: ${d.value || d.id || 'unknown'}`
@@ -1984,14 +2007,15 @@ async function handleTool(name, args) {
   if (name === 'push') {
     const { cred, error: authErr } = projectCredential()
     if (authErr) return authErr
+    const environment = args.environment || 'production'
+    const envPart = pathPart(environment, 'environment')
     const { id: projectId, error: resolveErr } = await resolveProjectId(args.project, cred)
     if (resolveErr) return resolveErr
-    const environment = args.environment || 'production'
     const mode = args.mode || 'published'
     const branch = args.branch || 'main'
     const body = { mode, branch }
     if (args.version) body.version = args.version
-    const result = await apiRequest('POST', `/core/projects/${projectId}/environments/${environment}/publish`, { cred, body })
+    const result = await apiRequest('POST', `/core/projects/${pathPart(projectId, 'project id')}/environments/${envPart}/publish`, { cred, body })
     if (result.success) {
       const d = result.data || {}
       const config = d.config || {}
@@ -2036,7 +2060,12 @@ async function handle(req) {
       return send({ jsonrpc: '2.0', id: req.id, result: { content: [{ type: 'text', text: refusalText(sent) }], isError: true } })
     }
     try {
-      const text = redact(await handleTool(name, args))
+      // A value that cannot be an API path part gets its answer as a plain
+      // result, the same as the Python server.
+      const text = redact(await handleTool(name, args).catch(e => {
+        if (e instanceof BadPathPart) return e.message
+        throw e
+      }))
       return send({ jsonrpc: '2.0', id: req.id, result: { content: [{ type: 'text', text }] } })
     } catch (e) {
       const text = redact(String((e && e.message) || e), { shapes: true })
