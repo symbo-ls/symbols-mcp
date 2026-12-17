@@ -166,11 +166,14 @@ def _node_rpc(requests, env=None):
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
-def test_node_text_tools_send_one_text_block():
+def test_node_text_tools_send_one_text_block(isolated_home):
     import os
     # login reaches API_BASE; point it at a closed local port so the call
-    # fails fast without the network.
-    env = {**os.environ, "SYMBOLS_API_URL": "http://127.0.0.1:9"}
+    # fails fast without the network. The child gets an environment built
+    # from scratch with the test's empty HOME (conftest.py), never a copy of
+    # the runner's.
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": str(isolated_home),
+           "SYMBOLS_API_URL": "http://127.0.0.1:9"}
     names = list(NODE_TEXT_TOOLS)
     r = _node_rpc([("tools/list", {})] + [("tools/call", {"name": n, "arguments": NODE_TEXT_TOOLS[n]}) for n in names], env)
     tools = {t["name"]: t for t in r[1]["result"]["tools"]}

@@ -88,7 +88,7 @@ class _StandIn(BaseHTTPRequestHandler):
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
-def test_node_server_names_the_candidates():
+def test_node_server_names_the_candidates(isolated_home):
     httpd = HTTPServer(("127.0.0.1", 0), _StandIn)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
@@ -100,7 +100,10 @@ def test_node_server_names_the_candidates():
             json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
                         "params": {"name": "publish", "arguments": {"project": "fly", "token": "t"}}}),
         ]
+        # HOME is the test's empty one (conftest.py): with no HOME, Node falls
+        # back to the account's real home folder.
         env = {"PATH": __import__("os").environ.get("PATH", ""),
+               "HOME": str(isolated_home),
                "SYMBOLS_API_URL": f"http://127.0.0.1:{httpd.server_address[1]}"}
         proc = subprocess.run(["node", str(NODE_SERVER)], input="\n".join(lines) + "\n",
                               capture_output=True, text=True, timeout=60, env=env)
