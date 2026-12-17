@@ -546,6 +546,7 @@ smbls restore                                 Restore local source from a pre-wr
 smbls sdk                                     Proxy SDK service methods (debugging)
 smbls sdk --list                              List all available SDK methods
 smbls sdk --service <name>                    Filter methods by service
+smbls whoami --json                           Get the session information of the currently signed in user
 smbls ask [question...]                       Chat with AI about your project
 smbls channels                                List + switch active CLI channel, with per-channel auth state
 smbls config                                  Configure project settings (interactive or flag-driven)
@@ -589,6 +590,29 @@ smbls publish --dry-run                    # print planned operations without ex
 smbls publish --ssr                        # also pre-render every static route for the platform renderer
 smbls publish --ssr --ssr-variant-budget 8 --ssr-variant-route-cap 1024   # the agent-view renders' own size budgets (MB for all, KB for one)
 ```
+**Get an Auth token to use the sdk services**
+
+Interacting with Symbols from a desktop application should be done by calling the sdk on the Symbols site, and not using the Symbols website in a web browser. To use the sdk from an agent, you will need an auth token.
+
+Get the `authToken` with the CLI command:
+
+```bash
+smbls whoami --json
+```
+
+It prints a JSON object that describes the current user:
+
+| Key | Type | Meaning |
+| `apiBaseUrl` | string | The URL of the API endpoint the user is logged into. The SDK will need to make calls against this URL. |
+| `channel` | string | The environment channel the user is connected to. |
+| `isProduction` | boolean | `true` when the user is logged into the production environment. |
+| `email` | string | The email address of the current user. |
+| `signedIn` | boolean | `true` when the user is signed in. |
+| `tokenState` | string | The time left until the token expires. |
+| `authToken` | string | The auth token for the current user. The sdk needs it to interact with Symbols. |
+| `refreshToken` | string | The refresh token for the current user. Use it to refresh the session. |
+| `hasSessionKey` | boolean | `true` when the user has a session key. A user can be logged in without one. |
+| `otherChannels` | list | The other channels the user is logged into. |
 
 **Publish-time pre-render (`--ssr`).** Off by default. `smbls publish --ssr`, or `"prerender": true` in `symbols.json`, pre-renders every static route after the push and stores the result on the platform for the version it pushed: one row per route, outside the project content. The platform renderer serves it. `--no-ssr` wins over the config, and `brender: false` keeps it off. A CLI write keeps `prerender` in `symbols.json` since cli 3.14.827; an older CLI dropped it (with `smbls`, `name`, `framework` and other read keys) in the version stamp after every push or sync, so with an older CLI pass `--ssr` on the publish.
 
