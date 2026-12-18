@@ -39,6 +39,14 @@ FORBIDDEN = [
     re.compile(r"--password <", re.I),
     re.compile(r"--token <", re.I),
     re.compile(r"TOKEN=<", re.I),
+    # A line that tells an agent to get, print or pass the sign-in token or
+    # the refresh token, or a table that offers them as fields to use: the
+    # value would land in the chat. (A line that warns against it, such as
+    # "Don't pass auth tokens via --token", is not an instruction to do it.)
+    re.compile(r"^\s*(?:[-*#>]+\s*|\d+\.\s*)?(?:get|fetch|print|copy|pass|paste)\b[^.\n|]{0,40}?"
+               r"\b(?:auth ?token|authtoken|refresh ?token|refreshtoken)\b", re.I | re.M),
+    re.compile(r"`(?:authToken|refreshToken)`\s*\|", re.I),
+    re.compile(r"\bneeds? an? auth ?token\b", re.I),
 ]
 
 SHIPPED = sorted(

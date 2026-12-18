@@ -585,11 +585,11 @@ smbls publish --dry-run                    # print planned operations without ex
 smbls publish --ssr                        # also pre-render every static route for the platform renderer
 smbls publish --ssr --ssr-variant-budget 8 --ssr-variant-route-cap 1024   # the agent-view renders' own size budgets (MB for all, KB for one)
 ```
-**Get an Auth token to use the sdk services**
+**Sign-in for the SDK and agents**
 
-Interacting with Symbols from a desktop application should be done by calling the sdk on the Symbols site, and not using the Symbols website in a web browser. To use the sdk from an agent, you will need an auth token.
+Interacting with Symbols from a desktop application should be done by calling the sdk on the Symbols site, and not using the Symbols website in a web browser. The sign-in stays outside the chat: ask the user to run `smbls login` in a terminal; never paste or print a token. The CLI and the Symbols MCP server read that sign-in themselves.
 
-Get the `authToken` with the CLI command:
+Check which account and channel are signed in with the CLI command:
 
 ```bash
 smbls whoami --json
@@ -604,8 +604,6 @@ It prints a JSON object that describes the current user:
 | `email` | string | The email address of the current user. |
 | `signedIn` | boolean | `true` when the user is signed in. |
 | `tokenState` | string | The time left until the token expires. |
-| `authToken` | string | The auth token for the current user. The sdk needs it to interact with Symbols. |
-| `refreshToken` | string | The refresh token for the current user. Use it to refresh the session. |
 | `hasSessionKey` | boolean | `true` when the user has a session key. A user can be logged in without one. |
 | `otherChannels` | list | The other channels the user is logged into. |
 
