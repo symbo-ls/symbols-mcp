@@ -1345,6 +1345,7 @@ A text drawn first in a fallback face and then again in its own face jumps: its 
 |---|---|---|
 | element prop | `faceWait: true` | the element and every text inside it stay unseen until the faces that draw that text are loaded |
 | element prop | `faceWait: false` | this element does not wait, also under the design-system flag |
+| element prop | `faceWait: (el, s, ctx) => …` | called with the element, its state and its context each time the element renders: `true` and `false` act as above; any other answer, or a throw, counts as not set (the design-system flag decides) |
 | design system | `faceWait: true` | every element with a text of its own waits for its own faces |
 | design system | `faceWait: 'firstView'` | a fresh render's first view waits as one: the page stays unseen until the faces its layout asked for are in; no text waits on its own (below; since smbls 3.14.882) |
 | every element | `el.facesReady()` | `Promise<FontFace[]>` of the faces that draw the element's text (below); no prop needed |

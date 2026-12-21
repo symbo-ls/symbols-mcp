@@ -332,6 +332,18 @@ export const Grid = {
 }
 ```
 
+**A width key and a height key that set the same property: the width key wins.** smbls sorts the width rules (`max-width`, `min-width`) after every other conditional rule, whatever order the keys have. So on a short phone screen, `'@phone': { padding: 'B' }` (a `max-width` query) beats `'@short': { padding: 'A' }` (a `max-height` query), even when `@short` comes after `@phone`. To let the height rule win, give the property two queries that never match together:
+
+```js
+export const Tour = {
+  padding: 'C',
+  '@media screen and (max-width: 743.98px) and (min-height: 640.02px)': { padding: 'B' }, // a phone, not short
+  '@media screen and (max-width: 743.98px) and (max-height: 640px)': { padding: 'A' }     // a short phone
+}
+```
+
+A key with a width and a height condition alone is not enough: it sorts with the plain width rules of the same `max-width`, and inside that group the rules keep the order in which the app first made them, not the key order. In development, smbls warns when a height-only key follows a width key on the same property (since smbls 3.14.899).
+
 #### Breakpoints that follow a container — `breakpointsFrom`
 
 Breakpoint keys (`@mobileL`, `@tabletS`, …) are window media queries. A subtree drawn narrower than the window (a page editor's canvas, a device preview, a side panel) can measure its own box instead:
