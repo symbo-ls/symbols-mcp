@@ -51,3 +51,11 @@ def test_bundle_server_takes_no_credential_argument():
     assert not CREDENTIAL_PROP.search(server), CREDENTIAL_PROP.search(server).group(0)
     login = re.search(r"name: 'login',[\s\S]{0,600}?inputSchema: (\{[^\n]*\})", server)
     assert login and login.group(1) == "{ type: 'object', properties: {} }", login and login.group(0)
+
+
+def test_packages_leave_the_docs_folder_in_the_repository():
+    """The bundle and the PyPI source file carry the program, its rules and its tests."""
+    with zipfile.ZipFile(BUNDLE) as z:
+        assert [n for n in z.namelist() if n.startswith("docs/")] == []
+    text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert re.search(r'^\[tool\.hatch\.build\.targets\.sdist\]\nexclude = \["/docs"\]$', text, re.M)

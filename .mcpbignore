@@ -10,6 +10,7 @@ server.json
 pyproject.toml
 uv.lock
 dist/
+docs/
 *.mcpb
 __pycache__/
 *.py[cod]
