@@ -735,7 +735,7 @@ The official Symbols-hosted edge worker — no install, no process to keep alive
 
 | Env | URL |
 |---|---|
-| Production | `https://symbols-mcp.symbols.workers.dev` |
+| Production | `https://mcp.symbols.app` |
 | Dev / next | `https://symbols-mcp-dev.nika-980.workers.dev` |
 
 Configure any MCP-aware editor with the `url` form (no `command` / `args`):
@@ -744,7 +744,7 @@ Configure any MCP-aware editor with the `url` form (no `command` / `args`):
 {
   "mcpServers": {
     "symbols-mcp": {
-      "url": "https://symbols-mcp.symbols.workers.dev"
+      "url": "https://mcp.symbols.app"
     }
   }
 }
@@ -766,13 +766,13 @@ Useful REST endpoints (all return JSON):
 The hosted worker accepts project identity as URL parameters and uses them to fetch the live project context from the Symbols KV cache. Pass them on every MCP request:
 
 ```
-https://symbols-mcp.symbols.workers.dev/?owner=acme&key=storefront
+https://mcp.symbols.app/?owner=acme&key=storefront
 ```
 
 Equivalent legacy form (slash-separated, accepted for backward-compat):
 
 ```
-https://symbols-mcp.symbols.workers.dev/?project_key=acme/storefront
+https://mcp.symbols.app/?project_key=acme/storefront
 ```
 
 When project context is found, every tool that takes an active-project argument (`generate_component`, `generate_page`, `convert_*`, `get_project_context`, `save_to_project`, `publish`, `push`) automatically scopes to that project — components, pages, design-system tokens, state, and functions are surfaced into the prompt so generations match the project's actual surface area, not generic defaults.
