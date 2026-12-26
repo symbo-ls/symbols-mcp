@@ -1,6 +1,6 @@
 # F1B: the stdio `login` tool and the credential contract
 
-Status: design note. No code changes in this commit.
+Status: built. It ships with `@symbo.ls/mcp` and `symbols-mcp` 3.14.789.
 
 Scope: this repository, both stdio servers:
 
@@ -142,7 +142,7 @@ Each test file runs as its own process. T1 to T9 run against both servers.
 - One output filter per server (C5), on the tool-result, error and stderr/log paths.
 - `_api_request` / `apiRequest` lose their `token` / `api_key` parameters and take the credential from the resolver.
 - Both servers pass the same tests.
-- Release goes through the project's release pipeline: PyPI, npm, the desktop bundle and the registry entry together. No hand publish and no hand version change.
+- Release: npm, PyPI, the desktop bundle and the registry entry name one version. The bundle is rebuilt in the release commit. While the automatic release is off, npm and then PyPI are published by hand from frozen files; the registry entry follows after both are read back.
 
 ## 7. Decisions
 
