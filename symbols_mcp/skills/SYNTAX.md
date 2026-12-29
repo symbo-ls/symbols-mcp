@@ -1240,6 +1240,8 @@ export const ErrorMsg = {
 
 `if` removes from DOM. For tabs/views, use `show:` / `hide:` (Rule 18).
 
+An element whose `if` is false is not made: no node, no children, and its `onInit`, `onCreate`, `onRender` and `onMounted` do not run. They run when the `if` first turns true; each time it opens again, `onRender` and `onMounted` run again. So never put code in the element's own `onRender` that must run while its `if` is false (a load that turns that `if` true): put it on a parent that is always made.
+
 ### `deferUntil` — build at the first need, then keep
 
 Since element 3.14.832 / smbls 3.14.880.
