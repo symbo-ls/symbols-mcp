@@ -165,14 +165,11 @@ Quit and re-open Claude Desktop. The server appears under the 🛠️ menu.
 
 ### Claude.ai (web)
 
-Claude.ai supports MCP servers via the **Integrations** panel (Pro / Team / Enterprise). Two paths:
+Claude.ai connects to a remote MCP server as a **connector** (called an integration before). Three paths:
 
-1. **Hosted (no setup):** if your org has connected the Symbols integration via the Symbols team, you'll see `Symbols` in the integrations list — toggle on.
-2. **Custom server:** Settings → Profile → Integrations → Add custom integration. Provide:
-   - **Type:** `MCP`
-   - **Transport:** `SSE` (web requires SSE — see [Transport modes](#transport-modes))
-   - **URL:** `https://<your-host>:<port>/sse`
-   - Run the server somewhere reachable, behind your own TLS and access control: `MCP_TRANSPORT=sse MCP_HOST=0.0.0.0 MCP_ALLOW_REMOTE_BIND=1 MCP_PORT=8080 uvx symbols-mcp` (the SSE transport has no authentication; see [Transport modes](#transport-modes))
+1. **Hosted (no setup):** if your org has connected the Symbols integration via the Symbols team, you'll see `Symbols` in the list of connectors — toggle on.
+2. **Hosted, added by hand:** in the connector settings, add a custom connector with the URL `https://mcp.symbols.app`. It speaks Streamable HTTP, the transport that the connector docs of Claude recommend; there is nothing to install or to run (see [Streamable HTTP](#streamable-http-hosted-worker)).
+3. **Your own server:** run it somewhere reachable, behind your own TLS and access control: `MCP_TRANSPORT=sse MCP_HOST=0.0.0.0 MCP_ALLOW_REMOTE_BIND=1 MCP_PORT=8080 uvx symbols-mcp`. Add a custom connector with the URL `https://<your-host>:<port>/sse`. Over HTTP this package serves only SSE, the older transport, which claude.ai still accepts. It has no authentication (see [Transport modes](#transport-modes)).
 
 ### Cursor
 
@@ -881,7 +878,7 @@ You're on an old version. See [Updating](#updating).
 | One-off run | `uvx symbols-mcp` |
 | Always-latest | `uvx --refresh symbols-mcp` |
 | Local dev | `uv run symbols-mcp` (from repo) |
-| SSE for web clients | `MCP_TRANSPORT=sse uvx symbols-mcp` |
+| SSE (self-hosted HTTP) | `MCP_TRANSPORT=sse uvx symbols-mcp` |
 | Run audit CLI | `node bin/symbols-audit.cjs ./symbols` |
 | Slash command (Claude Code) | `/symbols-audit [path]` |
 
