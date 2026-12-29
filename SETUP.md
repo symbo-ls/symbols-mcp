@@ -738,6 +738,8 @@ The official Symbols-hosted edge worker — no install, no process to keep alive
 | Production | `https://mcp.symbols.app` |
 | Dev / next | `https://symbols-mcp-dev.nika-980.workers.dev` |
 
+The MCP endpoint is `/`; `/mcp` answers the same.
+
 Configure any MCP-aware editor with the `url` form (no `command` / `args`):
 
 ```json

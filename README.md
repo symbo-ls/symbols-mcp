@@ -253,6 +253,6 @@ Three patterns:
 - **Per-tool quick-starts with workspace connection** (s1m0ne Bridge + MCP + rules): [docs.symbols.app/simone](https://docs.symbols.app/simone)
 - **Local development:** clone the repo, run from source, `.mcp.json` template
 - **Using `/symbols-audit` & other tools in non-Claude-Code editors:** natural language, custom commands per editor, shell fallback, sourcing the bundled venv directly
-- **Transport modes:** stdio (default) and SSE (for claude.ai web / remote clients)
+- **Transport modes:** stdio (default), SSE (self-hosted), and the hosted Streamable HTTP server at `https://mcp.symbols.app`
 - **Audit CLI:** standalone `bin/symbols-audit.cjs` for CI / pre-commit
 - **Updating** and **Troubleshooting** (PATH issues, stale versions, missing tools)
