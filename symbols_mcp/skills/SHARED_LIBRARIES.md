@@ -256,6 +256,25 @@ So a second app that links the same library payload, and the livesync re-init th
 
 The loop above is the core, simplified. The real merge is `mergeSharedLibraries` in `@symbo.ls/utils` (`smbls/packages/utils/sharedLibraries.js`): it also merges `system/default` — the base library — LAST, whatever its position in the array, and ranks the default font family claim the same way (see [Order of Precedence](#order-of-precedence)). And it merges a library's `polyglot.translations` language by language and key by key, like `designSystem`, not by the missing second-level keys of the loop above (see [Polyglot translations](#polyglot-translations)).
 
+### Per-context library registry
+
+A declared library that a published function imports is found through two registries:
+
+1. **The context's own map** — `context.globalScope[Symbol.for('smbls.libraryPackages')]`, a non-enumerable `spec -> view` map. Each view is a shallow, per-context copy of one `sharedLibraries` entry; its code bags (`functions`, `methods`, `snippets`) are copies bound to the library's own globalScope in THIS context (else the context's).
+2. **The process-global `globalThis.__SMBLS_PKGS__`** — the RAW library objects; the first registration wins. No context is ever reachable from it.
+
+An import BINDING at the top of a file (`import lib from '@symbo-ls/<lib>/context.js'`, `import { fn } from '@symbo-ls/<lib>/functions/x.js'`) reads the context's map before the process-global one; a binding from a bag folder (`components`, `functions`, `methods`, `pages`) reads the merged `context.<bag>` before both, and one from `designSystem` reads `context.designSystem`, then the process-global registry. A literal `import('@symbo-ls/<lib>/…')` in a function body reads only the process-global registry (see [Merge Logic](#merge-logic)).
+
+Both registries key a library under both scope spellings (`@symbo-ls/<key>` and `@symbo.ls/<key>`) of:
+- its PRIMARY name: `key`, else `name`, else `__libraryKey`;
+- every npm-scoped identifier it carries, as an alias: `__libraryName`, and `__libraryKey` / `name` when they are `@symbo-ls/…` / `@symbo.ls/…`.
+
+`__libraryName` is the library's npm package name. Frank stamps it from the library's `package.json` at the library's own push (only an `@symbo-ls/…` / `@symbo.ls/…` name), and the runner stamps it when it resolves a library. So a consumer that imports `@symbo-ls/acme-ui/…` reaches a library whose record key is different.
+
+Every primary registers before any alias, so an alias never takes a slot another library owns by record key. When two libraries claim the same alias, the first keeps it and smbls warns: `shared library "<b>" also claims <spec>, which "<a>" already owns`.
+
+Do not write either registry from project code, and do not read `__SMBLS_PKGS__` to reach a library's functions: the raw object's bags are bound to no context. Call the function through `el.call('name')`.
+
 ### deepMerge Behavior
 
 `deepMerge` is the ELEMENT-DEFINITION merge (extends chains). The shared-library merge above never calls it, so its `METHODS_EXL` filter does not apply to library bags — the library merge has its own guard for method names, see [Methods named like built-in element methods](#methods-named-like-built-in-element-methods).

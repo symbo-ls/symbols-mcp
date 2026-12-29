@@ -208,7 +208,7 @@ export const GameCanvas = {
 }
 ```
 
-Frank wraps mutable globalScope entries in a `Smut` object so writes survive serialization. That only triggers for values that already live in `globalScope.js`.
+Frank moves a module-scope `let` / `var` that a published function uses into one shared `Smut` object, so writes survive serialization. Each initial value ships as code that recreates it (plain data, `Map` / `Set` / `Date` / `RegExp`, or an initializer that reads only runtime globals such as `Promise.resolve()`); a class instance or an initializer that reads project names refuses the publish (`unrecreatable-mutable-seed`). See FRAMEWORK.md → Mutable seeds and `globalThis.__SMBLS_BOOT_ERRORS__`.
 
 #### FA202 — Helper functions used in 2+ files go in `globalScope.js`
 
@@ -605,6 +605,12 @@ audit warnings and bundle output:
 - A package `dependencies.js` declares but `node_modules` lacks is stubbed
   while frank builds; its `import('<pkg>')` is published for the browser
   to load. It need not be installed for push.
+- A literal `import('@symbo-ls/<lib>/<bag>/<file>.js')` in a function body
+  becomes a facade that hands back exactly that module's exports, read from
+  the library's registered bag — only when frank can prove the bag carries
+  them; otherwise the publish is refused
+  (`unprovable-library-subpath-import`, see FRAMEWORK.md → Publish refusals
+  and emission findings).
 - `setTimeout` / `queueMicrotask` stubs in the serialization scanner now
   swallow async user-code rejections (won't crash frank).
 - The free-variable scanner no longer false-positives on object-literal
