@@ -780,7 +780,7 @@ $isSafari: { paddingTop: 'env(safe-area-inset-top)' }
 paddingTop: (el, s) => isSafari(s) ? 'env(safe-area-inset-top)' : undefined
 ```
 
-**Same gotcha shape for `if:` and animation:** `if:` IS reactive but each toggle re-creates / destroys the DOM node, killing CSS transitions. For animated show/hide, use `hide:` / `show:` (CSS_PROPS_REGISTRY entries that reactively toggle `display` without destroying the node).
+**Same gotcha shape for `if:` and animation:** `if:` IS reactive, but it takes the DOM node out of the document and puts the same node back (RULES.md Rule 18), and a CSS transition does not run across that. `hide:` / `show:` (CSS_PROPS_REGISTRY entries) keep the node in the document but set `display: none`, which cuts a transition too. For animated show/hide, use `opacity + pointerEvents` (#16 above).
 
 ---
 

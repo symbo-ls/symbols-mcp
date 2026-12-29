@@ -498,10 +498,17 @@ The `/` (main) page defines the persistent layout. Sub-pages render inside the t
 
 ## Rule 18 — Tab/view switching: use `show:` or `hide:`, NOT `if:` or manual DOM
 
-⚠️ **`if:` is DESTRUCTIVE.** Each `if:` toggle false → true destroys the DOM node and re-creates it on the next true. CSS transitions, focus state, scroll position, video playback, IntersectionObserver subscriptions, mounted libraries (chart.js, mapbox, leaflet) — all reset every toggle (a library mounted in a `Bridge` host is the exception: the host keeps it across `if:` toggles and never mounts it twice). For animated show/hide, use `hide:` (a CSS_PROPS_REGISTRY entry that reactively toggles `display`). For modal/dropdown opacity-fade, use the `opacity + pointerEvents` pattern (COMMON_MISTAKES #16).
+⚠️ **`if:` takes the node out of the document.** When `if:` turns false, the DOM node is removed and `onRemove` runs. When it turns true again, the SAME node goes back in, with its children, state and listeners: `onRender` and `onMounted` run again, `onInit` and `onCreate` do not. A new node is made only at the first opening of an element that began false, and when the element itself is built again (`el.reset()`, a `children` row whose definition changed, a parent that is built again).
 
-- **`if:`** removes / re-creates from DOM — reserve for content that genuinely shouldn't exist when the condition is false (404 page, error state, unmounted modal contents).
-- **`show:`** / **`hide:`** toggles visibility (keeps in DOM) — for tabs, views, toggles, animated reveals.
+What each toggle costs:
+
+- The browser keeps some things only while a node is in the document: focus and scroll position are lost, a playing video pauses, an `<iframe>` loads again, and a CSS transition does not run across the removal or the return.
+- `onRender` runs at each opening, so a library it mounts (chart.js, mapbox, leaflet) is mounted again on the same node unless the code checks for it. A library mounted in a `Bridge` host is the exception: the host keeps it across `if:` toggles and never mounts it twice.
+
+`show:` / `hide:` leave the node in the document and run no lifecycle hook. They set `display: none`, so a CSS transition does not run across them either: for an animated open / close (modal, dropdown, fade), use the `opacity + pointerEvents` pattern (COMMON_MISTAKES #16).
+
+- **`if:`** removes from DOM and puts back; nothing is built before the first true — reserve for content that genuinely shouldn't exist when the condition is false (404 page, error state, unmounted modal contents).
+- **`show:`** / **`hide:`** toggles visibility (keeps in DOM) — for tabs, views, toggles that switch at once.
 
 ```js
 // ✅ — show/hide pattern for tabs
@@ -618,7 +625,7 @@ export const MapPanel = {
 }
 ```
 
-For animated show/hide, prefer `hide:` (a CSS_PROPS_REGISTRY entry that reactively toggles `display`) over `if:`. `if:` IS reactive, but each toggle re-creates the DOM node which kills CSS transitions.
+For animated show/hide, use neither `if:` nor `hide:`. Both ARE reactive, but `if:` takes the DOM node out of the document (Rule 18) and `hide:` (a CSS_PROPS_REGISTRY entry) sets `display: none`: a CSS transition does not run across either. Keep the element shown and animate `opacity` with `pointerEvents` (COMMON_MISTAKES #16).
 
 ---
 
