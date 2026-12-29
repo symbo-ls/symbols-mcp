@@ -2398,7 +2398,7 @@ def verify_frankability(symbols_dir: str) -> str:
     Not the check apply-edits runs after each batch: verify-or-rollback
     measures the SOURCE scan (frank.toJSON({ scanAndFix: false }), the project
     before frank's fix pass), so a name the fix pass would repair still counts
-    as a regression there. frank-audit before <r36 version> ran that source
+    as a regression there. frank-audit before 3.14.792 ran that source
     scan here too and returned no fixedIssues.
 
     Returns: JSON { schema, isFrankable, residualIssues, fixedIssues,
