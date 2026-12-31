@@ -1453,6 +1453,18 @@ paints a native tooltip nobody asked for.
 Measured on the smbls element runtime; the runtime test that pins this
 table and this rule change together.
 
+`title` is one of many such names. A prop given as a FUNCTION stays a
+function for a child that reads it when its name is:
+
+  - a framework key: `value`, `text`, `html`, `data`, `content`, `query`,
+    `key`, `state`, `variables` …
+  - a CSS property: `color`, `size`, `order`, `position` …
+  - an attribute of the component's own tag: `label` on an option, `name`
+    and `type` on a button, `cite` on a blockquote …
+
+Give it as a template (`value: '{{ key }}'`) or give it another name
+(`figure`, `amount`).
+
 ## The key comes from the LOCATION, never from the copy
 
   <namespace>.<area>.<element>      e.g. preview.navbar.editorLink
